@@ -1,0 +1,20 @@
+[
+{ "name":"action-button", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"background", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"ban-showcase", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:53 GMT" },
+{ "name":"card-select", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"champion-bench", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"champion-grid", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:53 GMT" },
+{ "name":"champion-ring", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"config", "type":"directory", "mtime":"Sat, 25 Jul 2026 17:40:21 GMT" },
+{ "name":"emotes", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"perks", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"position-assignment", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"report-bug-button", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:53 GMT" },
+{ "name":"subteams", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"summoner", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:53 GMT" },
+{ "name":"summoner-object", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"team-bans", "type":"directory", "mtime":"Sat, 25 Jul 2026 17:51:30 GMT" },
+{ "name":"trades", "type":"directory", "mtime":"Sun, 11 Jan 2026 23:22:54 GMT" },
+{ "name":"top-darkening.png", "type":"file", "mtime":"Sun, 11 Jan 2026 23:22:53 GMT", "size":22720 }
+]

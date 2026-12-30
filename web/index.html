@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talon</title>
+<link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ================= 左侧导航：两大项 ================= -->
+  <aside class="nav-rail">
+    <div class="brand">
+      <img src="/web/talon.png" alt="" class="brand-ico" onerror="this.style.display='none'">
+      <div class="brand-txt"><b>Talon</b><span>LOL 只读助手</span></div>
+    </div>
+
+    <nav class="nav-list">
+      <button class="tab active" data-tab="client">
+        <svg viewBox="0 0 24 24"><path d="M20 3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 16H4V5h16v14zM6 7h9v2H6V7zm0 4h9v2H6v-2zm0 4h6v2H6v-2z"/></svg>
+        <span>客户端</span>
+      </button>
+      <button class="tab" data-tab="software">
+        <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 2a8 8 0 1 1 0 16 8 8 0 0 1 0-16zm-1 3v6l5 3 .9-1.5-4.4-2.6V7H11z"/></svg>
+        <span>软件</span>
+      </button>
+    </nav>
+
+    <div class="nav-bottom">
+      <div class="status-pill" title="客户端连接状态">
+        <span class="dot" id="dot-lcu"></span>
+        <span id="lcu-label">未连接</span>
+      </div>
+      <button class="btn ghost sm quit" id="btn-quit">
+        <svg viewBox="0 0 24 24"><path d="M10 17l1.4-1.4-3.6-3.6H21v-2H7.8l3.6-3.6L10 5l-6 6 6 6zM4 4h8V2H4a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h8v-2H4V4z"/></svg>
+        退出
+      </button>
+    </div>
+  </aside>
+
+  <!-- ================= 内容区 ================= -->
+  <div class="content">
+    <header class="titlebar">
+      <div class="identity" id="identity">
+        <span class="who" id="id-name">未连接</span>
+        <span class="sep">·</span>
+        <span class="state" id="id-phase">—</span>
+      </div>
+    </header>
+
+    <main>
+
+      <!-- ============ 客户端 ============ -->
+      <section id="pane-client" class="pane active">
+        <div class="page-head">
+          <h1>客户端</h1>
+        </div>
+
+        <div class="setting-list">
+          <div class="setting-row">
+            <div class="s-ico">🔒</div>
+            <div class="s-txt"><b>锁定游戏与客户端设置</b><small id="lock-hint">游戏 3 项 + 客户端 5 项可锁定</small></div>
+            <label class="switch">
+              <input type="checkbox" id="lock-toggle">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">↩️</div>
+            <div class="s-txt"><b>还原</b><small>把设置恢复到锁定时保存的基准</small></div>
+            <button class="btn" id="btn-restore">还原</button>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">📁</div>
+            <div class="s-txt"><b>客户端路径</b><small id="k-cfg">未找到</small></div>
+            <span class="s-val" id="k-install">—</span>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🎮</div>
+            <div class="s-txt"><b>对局状态</b><small>对局中锁定会暂停</small></div>
+            <span class="s-val" id="k-ingame">—</span>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">✏️</div>
+            <div class="s-txt"><b>个人签名</b><small>修改个人卡片的签名</small></div>
+            <input class="inp" id="pf-status" placeholder="输入签名" style="width:200px">
+            <button class="btn" id="btn-save-status">保存</button>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🟢</div>
+            <div class="s-txt"><b>在线状态</b><small>修改你的在线状态</small></div>
+            <select class="sel" id="pf-avail">
+              <option value="chat">在线</option>
+              <option value="away">离开</option>
+              <option value="dnd">请勿打扰</option>
+              <option value="offline">隐身</option>
+              <option value="mobile">手机在线</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🪟</div>
+            <div class="s-txt"><b>修复客户端窗口</b><small>窗口大小异常时重置为 1600×900 并居中</small></div>
+            <button class="btn" id="btn-fix-window">修复</button>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🔄</div>
+            <div class="s-txt"><b>重启客户端</b><small>重启界面而不需要重新排队</small></div>
+            <button class="btn" id="btn-restart-client">重启</button>
+          </div>
+        </div>
+
+        <div class="sub-tabs">
+          <button class="subtab active" data-sub="live">对局</button>
+          <button class="subtab" data-sub="history">战绩</button>
+          <button class="subtab" data-sub="players">玩家</button>
+        </div>
+
+        <!-- 子页：对局 -->
+        <section id="sub-live" class="subpane active">
+          <div class="card hidden" id="bp-card">
+            <div class="card-head">
+              <h2 id="bp-title">战绩</h2>
+              <div class="side-switch" id="bp-side">
+                <button class="active" data-side="my">友方</button>
+                <button data-side="their">敌方</button>
+              </div>
+            </div>
+            <div class="matrix">
+              <div class="matrix-players" id="bp-players"></div>
+              <div class="matrix-games">
+                <div class="matrix-head" id="bp-head"></div>
+                <div class="matrix-cols" id="bp-cols"></div>
+              </div>
+            </div>
+          </div>
+          <div class="card" id="live-empty">
+            <p class="empty-big">当前不在对局中</p>
+          </div>
+          <div id="live-body" class="hidden">
+            <div class="card">
+              <div class="card-head"><h2>对局</h2><span id="live-mode" class="sub"></span></div>
+              <div class="live-top">
+                <div class="clock"><span id="live-time">0:00</span><small>对局时间</small></div>
+                <div class="score">
+                  <span class="blue" id="kills-blue">0</span><em>击杀</em><span class="red" id="kills-red">0</span>
+                </div>
+                <div class="timers" id="timers"></div>
+              </div>
+            </div>
+            <div class="row">
+              <div class="card grow"><div class="card-head"><h2>蓝色方</h2></div><table class="tbl players" id="team-blue"><tbody></tbody></table></div>
+              <div class="card grow"><div class="card-head"><h2>红色方</h2></div><table class="tbl players" id="team-red"><tbody></tbody></table></div>
+            </div>
+            <div class="card"><div class="card-head"><h2>事件</h2></div><ul class="events" id="live-events"></ul></div>
+          </div>
+        </section>
+
+        <!-- 子页：战绩 -->
+        <section id="sub-history" class="subpane">
+          <div class="card" id="me-card">
+            <div class="card-head"><h2>当前账号</h2><button class="btn ghost sm" id="btn-refresh-me">刷新</button></div>
+            <div id="me-body" class="me"><p class="empty">未连接客户端</p></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>最近对局</h2><span class="sub" id="hist-sum"></span></div>
+            <div class="chips" id="filters">
+              <button class="chip active" data-f="all">全部</button>
+              <button class="chip" data-f="420">单双排</button>
+              <button class="chip" data-f="440">灵活组排</button>
+              <button class="chip" data-f="450">大乱斗</button>
+            </div>
+            <div class="filters-row">
+              <select id="f-role" class="sel"><option value="">全部位置</option><option value="top">上单</option><option value="jungle">打野</option><option value="middle">中单</option><option value="bottom">下路</option><option value="utility">辅助</option></select>
+              <select id="f-result" class="sel"><option value="">全部结果</option><option value="win">仅胜利</option><option value="lose">仅失败</option></select>
+              <input id="f-champ" class="inp" placeholder="按英雄名筛选">
+            </div>
+            <ul class="matches" id="matches"><li class="empty">点「刷新」加载</li></ul>
+            <div class="btns"><button class="btn ghost" id="btn-more">加载更多</button></div>
+          </div>
+          <div class="card hidden" id="detail-card">
+            <div class="card-head"><h2>对局详情</h2><button class="btn ghost sm" id="btn-close-detail">关闭</button></div>
+            <div id="detail-body"></div>
+          </div>
+        </section>
+
+        <!-- 子页：玩家 -->
+        <section id="sub-players" class="subpane">
+          <div class="card">
+            <div class="card-head"><h2>添加标记</h2></div>
+            <div class="mark-form">
+              <input id="mark-name" class="inp" placeholder="召唤师名">
+              <select id="mark-reason" class="sel">
+                <option value="不想遇到">不想遇到</option>
+                <option value="挂机">挂机</option>
+                <option value="送人头">送人头</option>
+                <option value="骂人">骂人</option>
+                <option value="代练">代练</option>
+                <option value="其他">其他</option>
+              </select>
+              <input id="mark-note" class="inp" placeholder="备注（可选）">
+              <button class="btn primary" id="btn-mark">标记</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>已标记</h2><span class="sub" id="mark-count"></span></div>
+            <div id="mark-list" class="mark-list"><p class="empty">暂无标记</p></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>遇到过</h2><span class="sub" id="enc-count"></span></div>
+            <div id="enc-list" class="mark-list"><p class="empty">暂无记录</p></div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ============ 软件 ============ -->
+      <section id="pane-software" class="pane">
+        <div class="page-head">
+          <h1>软件</h1>
+        </div>
+
+        <div class="group-title">常规</div>
+        <div class="setting-list">
+          <div class="setting-row">
+            <div class="s-ico">📊</div>
+            <div class="s-txt"><b>默认对局数量</b><small>调整战绩页显示的最大对局数量</small></div>
+            <select class="sel" id="pr-matchCount">
+              <option value="10">10</option><option value="20">20</option>
+              <option value="30">30</option><option value="50">50</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🏆</div>
+            <div class="s-txt"><b>排位过滤</b><small>开启后战绩页只显示排位模式对局</small></div>
+            <label class="switch"><input type="checkbox" id="pr-rankOnly"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">📋</div>
+            <div class="s-txt"><b>保留对局信息</b><small>保留上一局内容直到下一局开始</small></div>
+            <label class="switch"><input type="checkbox" id="pr-keepGameInfo"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🎽</div>
+            <div class="s-txt"><b>对局详情显示段位</b><small>详情里显示当时段位</small></div>
+            <label class="switch"><input type="checkbox" id="pr-showDetailRank"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">⚡</div>
+            <div class="s-txt"><b>LCU API 并发数</b><small>值越大加载越快，但可能引起客户端卡顿</small></div>
+            <select class="sel" id="pr-apiConcurrency">
+              <option value="2">2</option><option value="4">4</option>
+              <option value="6">6</option><option value="10">10</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="group-title">日志与数据</div>
+        <div class="setting-list">
+          <div class="setting-row">
+            <div class="s-ico">📝</div>
+            <div class="s-txt"><b>日志等级</b><small>记录日志的详细程度</small></div>
+            <select class="sel" id="pr-logLevel">
+              <option value="Error">Error</option><option value="Warning">Warning</option>
+              <option value="Info">Info</option><option value="Debug">Debug</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">📄</div>
+            <div class="s-txt"><b>日志文件</b><small>打开日志所在文件夹</small></div>
+            <button class="btn" id="btn-open-log">打开文件夹</button>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">🧹</div>
+            <div class="s-txt"><b>清除缓存</b><small>删除英雄与装备图标的本地缓存</small></div>
+            <button class="btn" id="btn-clear-cache">清除</button>
+          </div>
+          <div class="setting-row">
+            <div class="s-ico">📂</div>
+            <div class="s-txt"><b>数据目录</b><small>设置基准、胜点记录、玩家标记</small></div>
+            <button class="btn" id="btn-open-data">打开</button>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/web/app.js"></script>
+</body>
+</html>
