@@ -625,8 +625,8 @@ def qss(font_family: str = None, theme: str = "light") -> str:
       border:0;border-bottom:2px solid transparent;font-size:13px;}}
     QTabBar::tab:selected{{color:{c['accent']};border-bottom-color:{c['accent']};font-weight:600;}}
     QTabBar::tab:hover{{color:{c['text']};}}
-    QToolTip{{background:{c['card']};color:{c['text']};border:1px solid {c['btn_border']};
-      border-radius:6px;padding:5px 8px;}}
+    QToolTip{{background:{c['card']};color:{c['text']};border:1px solid {c['border']};
+      border-radius:8px;padding:6px 10px;font-size:12px;}}
     QGroupBox{{border:0;font-weight:600;}}
     QTextBrowser{{background:{c['list']};border:1px solid {c['border']};border-radius:8px;padding:10px;}}
     """
@@ -927,8 +927,8 @@ def card(title: str | None = None, grouped: bool = False) -> tuple[QtWidgets.QFr
     if title:
         h = QtWidgets.QLabel(title)
         h.setObjectName("h2")
-        h.setStyleSheet("font-size:15px;font-weight:600;color:%s;margin-bottom:4px;" %
-                        THEMES.get(CURRENT_THEME, THEMES["dark"])["title"])
+        # 颜色交给全局 QSS（QLabel#h2），这里只留间距；否则切换日/夜间主题后标题不会跟着变色
+        h.setStyleSheet("margin-bottom:4px;")
         lay.addWidget(h)
     return f, lay
 
@@ -1447,10 +1447,23 @@ class _FramelessDialog(_FramelessMixin, QtWidgets.QDialog):
 
 
 class _FrogGame(QtWidgets.QWidget):
-    """感谢声明里的小游戏：20 秒内点击飞虫喂小青蛙（手绘动漫风，纯 QPainter 绘制，不依赖图片资源）。"""
+    """感谢声明里的小游戏：20 秒内点击横穿屏幕的飞虫喂小青蛙（手绘动漫风，纯 QPainter 绘制）。
+
+    飞虫三种：苍蝇 +1（最常见）、蚊子 +2（偶尔、稍快）、萤火虫 +5（更少、更快）。
+    所有飞虫都从屏幕左右两边飞入、横向穿过屏幕后离开；青蛙固定蹲在中间的荷叶上。
+    """
 
     W, H = 440, 236
     ROUND = 20.0
+    FS = 0.70            # 青蛙整体缩放（相对原始 108px 宽的造型）
+    FX, BY = 220.0, 180.0
+    EAT_T = 0.5
+
+    _KINDS = {
+        "fly":  {"score": 1, "speed": (56, 92),   "size": (0.90, 1.06), "r": 24},
+        "mosq": {"score": 2, "speed": (86, 122),  "size": (0.92, 1.06), "r": 24},
+        "fire": {"score": 5, "speed": (140, 176), "size": (0.94, 1.08), "r": 26},
+    }
 
     _PAL = {
         "light": {
@@ -1462,7 +1475,9 @@ class _FrogGame(QtWidgets.QWidget):
             "frog": ("#a8eef9", "#55b4de", "#3f9fd2"), "belly": "#d2f6fc",
             "out": "#1f2a5c", "eye": "#1b2a6b", "cheek": "#ff9fbb",
             "mouth": "#f58aa6", "mouth_in": "#ffb9ca", "tongue": "#ff6f95",
-            "bug": "#ffe08a", "bug_glow": "#ffe9a8",
+            "bug": "#ffe08a", "bug_glow": "#ffe9a8", "wing": "#ffffff",
+            "fly_body": "#b9c8dc", "fly_stripe": "#6c7f9c",
+            "mosq_body": "#ff9d7e", "mosq_head": "#ffb59f",
             "pill_bg": "#ffffff", "panel": "#ffffff", "wash": (255, 255, 255, 70),
             "text": "#1f2a5c", "sub": "#5a6aa0",
             "btn": "#ffd166", "btn_text": "#1f2a5c", "plus": "#ffffff",
@@ -1476,7 +1491,9 @@ class _FrogGame(QtWidgets.QWidget):
             "frog": ("#8fe2f3", "#3f9fd2", "#2f86bd"), "belly": "#bdeef8",
             "out": "#12183c", "eye": "#141f55", "cheek": "#ff8fae",
             "mouth": "#e97d9b", "mouth_in": "#ffa9bf", "tongue": "#ff6f95",
-            "bug": "#ffe08a", "bug_glow": "#ffe9a8",
+            "bug": "#ffe08a", "bug_glow": "#ffe9a8", "wing": "#ffffff",
+            "fly_body": "#a9b8cf", "fly_stripe": "#5d6f8c",
+            "mosq_body": "#ff9478", "mosq_head": "#ffab94",
             "pill_bg": "#ffffff", "panel": "#f6f7ff", "wash": (16, 22, 60, 95),
             "text": "#1f2a5c", "sub": "#5a6aa0",
             "btn": "#ffd166", "btn_text": "#1f2a5c", "plus": "#ffffff",
@@ -1498,29 +1515,39 @@ class _FrogGame(QtWidgets.QWidget):
         self._left = self.ROUND
         self._state = "idle"          # idle / play / over
         self._bugs = []
-        self._frog_x = self.W / 2.0
-        self._target_x = self._frog_x
-        self._tongue = None           # [x, y, life]
-        self._floats = []             # [[x, y, text, life]]
+        self._spawn_cd = 0.6
+        self._tongue = None           # [tx, ty, life, dur]
+        self._floats = []             # [[x, y, text, life, kind]]
         self._pops = []               # [[x, y, life]] 命中爆点
         self._t = 0.0
-        self._happy = 0.0             # 吃到飞虫后的开心表情计时
+        self._eat_t = 0.0             # 进食动画计时（>0 表示正在吃）
         self._blink = 2.4
         self._stars = ((46, 34, 7, 0.0), (390, 26, 9, 1.7), (302, 56, 5, 3.1),
                        (86, 82, 5, 4.2), (418, 92, 6, 2.4), (176, 24, 4, 5.0))
         self._body = self._make_body()
-        # 文字字体：优先内置手写体；缺失时退回系统中文字体
+        # 文字字体：用应用实际加载的字体（load_font() 的真实族名），缺失时退回系统中文字体
         self._ff = FONT
         try:
             fams = set(QtGui.QFontDatabase().families())
-            cur = self.font().family()
-            for cand in (FONT, cur, "Microsoft YaHei UI", "Microsoft YaHei", "SimHei"):
-                if cand and cand in fams:
+            app_fam = QtWidgets.QApplication.font().family()
+            for cand in (app_fam, FONT, "ShanHaiXiaRiYanHuo",
+                         "Microsoft YaHei UI", "Microsoft YaHei", "SimHei"):
+                if not cand:
+                    continue
+                if cand in fams:
                     self._ff = cand
+                    break
+                base = cand.split()[0]
+                hit = sorted(f for f in fams if f == base or f.startswith(base))
+                if hit:
+                    self._ff = hit[0]
                     break
         except Exception:
             pass
-        self._spawn_bugs(3)
+        # 初始 3 只飞虫直接分布在屏幕中间，往各自方向横穿离开；之后的新飞虫都从左右边缘飞入
+        r = self._rng
+        for i in range(3):
+            self._spawn_bug(x=self.W * (0.12 + 0.36 * i) + r.uniform(-22, 22))
         self._timer.start()
 
     def _font(self, px, bold=False):
@@ -1534,18 +1561,19 @@ class _FrogGame(QtWidgets.QWidget):
         self._score = 0
         self._left = self.ROUND
         self._state = "play"
-        self._bugs = []
-        self._spawn_bugs(3)
         self._tongue = None
         self._floats = []
         self._pops = []
-        self._happy = 0.0
+        self._eat_t = 0.0
+        while len(self._bugs) < 3:
+            self._spawn_bug()
         if not self._timer.isActive():
             self._timer.start()
 
     def stop(self):
         self._timer.stop()
         self._tongue = None
+        self._eat_t = 0.0
         if self._state == "play":
             self._state = "over"
             self._best = max(self._best, self._score)
@@ -1555,45 +1583,52 @@ class _FrogGame(QtWidgets.QWidget):
         super().hideEvent(ev)
 
     # ---- 逻辑
-    def _spawn_bugs(self, n):
-        for _ in range(n):
-            self._bugs.append(self._new_bug())
-
-    def _new_bug(self):
+    def _spawn_bug(self, kind=None, x=None, y=None, vx=None):
         r = self._rng
-        return {"x": r.uniform(30, self.W - 30), "y": r.uniform(36, 128),
-                "vx": r.choice((-1, 1)) * r.uniform(26, 58), "vy": r.uniform(-14, 14),
-                "ph": r.uniform(0, 6.28), "size": r.uniform(0.86, 1.12)}
+        if kind is None:
+            u = r.random()
+            kind = "fly" if u < 0.74 else ("mosq" if u < 0.95 else "fire")
+        spec = self._KINDS[kind]
+        if vx is None:
+            vx = r.choice((-1, 1)) * r.uniform(*spec["speed"])
+        if x is None:
+            x = -28.0 if vx > 0 else self.W + 28.0
+        if y is None:
+            y = r.uniform(46, 128)
+        bug = {"kind": kind, "score": spec["score"], "x": x, "y": y, "vx": vx,
+               "vy": r.uniform(-10, 10), "ph": r.uniform(0, 6.28),
+               "size": r.uniform(*spec["size"]), "r": spec["r"]}
+        self._bugs.append(bug)
+        return bug
 
     def _on_tick(self):
         dt = 0.03
         self._t += dt
-        self._frog_x += (self._target_x - self._frog_x) * 0.25
         for b in self._bugs:
             b["x"] += b["vx"] * dt
-            b["y"] += (b["vy"] + math.sin(self._t * 3.2 + b["ph"]) * 26) * dt
-            if b["x"] < 28:
-                b["x"] = 28
-                b["vx"] = abs(b["vx"])
-            elif b["x"] > self.W - 28:
-                b["x"] = self.W - 28
-                b["vx"] = -abs(b["vx"])
-            if b["y"] < 36:
-                b["y"] = 36
+            b["y"] += (b["vy"] + math.sin(self._t * 3.0 + b["ph"]) * 18) * dt
+            if b["y"] < 42:
+                b["y"] = 42
                 b["vy"] = abs(b["vy"])
-            elif b["y"] > 128:
-                b["y"] = 128
+            elif b["y"] > 132:
+                b["y"] = 132
                 b["vy"] = -abs(b["vy"])
+        # 飞出屏幕的移掉，保持场上有 3 只左右；新飞虫只从左右边缘飞入
+        self._bugs = [b for b in self._bugs if -32 < b["x"] < self.W + 32]
+        self._spawn_cd -= dt
+        if self._spawn_cd <= 0 and len(self._bugs) < 4:
+            self._spawn_bug()
+            self._spawn_cd = self._rng.uniform(0.45, 1.05)
         if self._tongue:
             self._tongue[2] -= dt
             if self._tongue[2] <= 0:
                 self._tongue = None
-        if self._happy > 0:
-            self._happy = max(0.0, self._happy - dt)
+        if self._eat_t > 0:
+            self._eat_t = max(0.0, self._eat_t - dt)
         self._blink -= dt
         if self._blink < -0.12:
             self._blink = self._rng.uniform(2.2, 4.8)
-        self._floats = [[x, y - 26 * dt, s, l - dt] for x, y, s, l in self._floats if l - dt > 0]
+        self._floats = [[x, y - 26 * dt, s, l - dt, k] for x, y, s, l, k in self._floats if l - dt > 0]
         self._pops = [[x, y, l - dt] for x, y, l in self._pops if l - dt > 0]
         if self._state == "play":
             self._left -= dt
@@ -1604,39 +1639,34 @@ class _FrogGame(QtWidgets.QWidget):
                 self._tongue = None
                 self._floats = []
                 self._pops = []
-                self._happy = 0.0
+                self._eat_t = 0.0
                 self._timer.stop()
         self.update()
 
     # ---- 交互
-    def mouseMoveEvent(self, ev):
-        self._target_x = min(max(float(ev.x()), 74.0), self.W - 74.0)
-
     def mousePressEvent(self, ev):
         if ev.button() != QtCore.Qt.LeftButton:
             return
-        self._target_x = min(max(float(ev.x()), 74.0), self.W - 74.0)
         if self._state != "play":
             self.start()
             return
         hit = None
         for b in self._bugs:
-            if (b["x"] - ev.x()) ** 2 + (b["y"] - ev.y()) ** 2 <= 26 ** 2:
+            dx, dy = b["x"] - ev.x(), b["y"] - ev.y()
+            if dx * dx + dy * dy <= (b["r"] + 6) ** 2:
                 hit = b
                 break
         if hit is not None:
-            self._tongue = [hit["x"], hit["y"], 0.16]
-            self._score += 1
-            self._happy = 0.36
-            self._floats.append([hit["x"], hit["y"] - 14, "+1", 0.6])
-            self._pops.append([hit["x"], hit["y"], 0.35])
+            self._score += hit["score"]
+            self._eat_t = self.EAT_T
+            self._tongue = [hit["x"], hit["y"], 0.18, 0.18]
+            self._floats.append([hit["x"], hit["y"] - 12, "+%d" % hit["score"], 0.7, hit["kind"]])
+            self._pops.append([hit["x"], hit["y"], 0.36])
             self._bugs.remove(hit)
-            nb = self._new_bug()
-            nb["x"] = self._rng.uniform(30, self.W - 30)
-            nb["y"] = self._rng.uniform(40, 96)
-            self._bugs.append(nb)
+            self._spawn_cd = min(self._spawn_cd, 0.2)
         else:
-            self._tongue = [float(ev.x()), float(ev.y()), 0.14]
+            # 点空：只轻轻吐一下舌头，不扣分
+            self._tongue = [float(ev.x()), float(ev.y()), 0.14, 0.14]
         self.update()
 
     # ---- 绘制工具
@@ -1752,8 +1782,8 @@ class _FrogGame(QtWidgets.QWidget):
         p.setPen(self._pen(pal["wave"], 2.2))
         p.drawPath(line)
         # 涟漪弧线
-        for cx, cy, rx, ry, a in ((96, 196, 26, 6, 80), (346, 188, 30, 7, 70),
-                                  (250, 224, 22, 5, 60), (402, 214, 18, 4, 60)):
+        for cx, cy, rx, ry, a in ((96, 198, 26, 6, 80), (346, 190, 30, 7, 70),
+                                  (250, 226, 22, 5, 60), (402, 216, 18, 4, 60)):
             col = QtGui.QColor(pal["ripple"])
             col.setAlpha(a)
             p.setPen(QtGui.QPen(col, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
@@ -1783,32 +1813,42 @@ class _FrogGame(QtWidgets.QWidget):
     def _draw_pads(self, p, fx, by):
         pal = self.pal
         # 远处的小荷叶 + 小荷花
-        for cx, cy, rx, ry in ((52, 218, 32, 9), (400, 226, 24, 7)):
+        for cx, cy, rx, ry in ((50, 220, 28, 8), (402, 227, 21, 6)):
             p.setPen(self._pen(pal["pad_out"], 2.0))
             p.setBrush(QtGui.QColor(pal["pad"]))
             p.drawPath(self._pad_path(cx, cy, rx, ry, 26))
-        self._draw_lotus(p, 394, 206)
-        # 青蛙脚下的大荷叶
+        self._draw_lotus(p, 394, 208)
+        # 青蛙脚下的大荷叶（按缩放后的青蛙尺寸收小）
+        pad_y = by + 49 * self.FS
         p.setPen(QtCore.Qt.NoPen)
         sh = QtGui.QColor(pal["pad_out"])
         sh.setAlpha(42)
         p.setBrush(sh)
-        p.drawEllipse(QtCore.QPointF(fx, by + 55), 58, 10)
-        p.setPen(self._pen(pal["pad_out"], 2.4))
+        p.drawEllipse(QtCore.QPointF(fx, pad_y + 5), 44, 7.5)
+        p.setPen(self._pen(pal["pad_out"], 2.2))
         p.setBrush(QtGui.QColor(pal["pad"]))
-        p.drawPath(self._pad_path(fx, by + 49, 70, 17, 30))
+        p.drawPath(self._pad_path(fx, pad_y, 52, 13.5, 30))
         # 叶脉
-        p.setPen(QtGui.QPen(QtGui.QColor(pal["pad_line"]), 1.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["pad_line"]), 1.5, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
         for ang in (128, 158, 188, 218, 248):
             rad = math.radians(ang)
-            p.drawLine(QtCore.QPointF(fx, by + 49),
-                       QtCore.QPointF(fx + math.cos(rad) * 54, by + 49 + math.sin(rad) * 13))
+            p.drawLine(QtCore.QPointF(fx, pad_y),
+                       QtCore.QPointF(fx + math.cos(rad) * 38, pad_y + math.sin(rad) * 9.5))
 
     # ---- 绘制：青蛙
     def _draw_frog(self, p, fx, by):
         pal = self.pal
+        fs = self.FS
+        # 进食动画：身体轻轻弹一下 + 挤压回弹
+        eating = self._eat_t > 0
+        dy, sq = 0.0, 0.0
+        if eating:
+            k = 1.0 - max(0.0, self._eat_t) / self.EAT_T     # 0 → 1
+            dy = -3.2 * math.sin(k * math.pi)
+            sq = 0.035 * math.sin(k * math.pi * 2.0)
         p.save()
-        p.translate(fx, by)
+        p.translate(fx, by + dy)
+        p.scale(fs * (1.0 + sq), fs * (1.0 - sq))
         body = self._body
         # 身体渐变
         g = QtGui.QLinearGradient(0, -50, 0, 54)
@@ -1833,23 +1873,23 @@ class _FrogGame(QtWidgets.QWidget):
         p.restore()
         # 手绘描边
         p.setBrush(QtCore.Qt.NoBrush)
-        p.setPen(self._pen(pal["out"], 3.0))
+        p.setPen(self._pen(pal["out"], 3.0 / fs * 0.82))
         p.drawPath(body)
-        # 眼睛（瞳孔盯着最近的飞虫；吃到飞虫 / 眨眼时闭眼）
+        # 眼睛（瞳孔盯着最近的飞虫；进食 / 眨眼时闭眼）
         near = None
         if self._bugs:
-            near = min(self._bugs, key=lambda b: (b["x"] - fx) ** 2 + (b["y"] - (by - 26)) ** 2)
+            near = min(self._bugs, key=lambda b: (b["x"] - fx) ** 2 + (b["y"] - (by - 26 * fs)) ** 2)
         px = py = 0.0
         if near is not None:
-            dx, dy = near["x"] - fx, near["y"] - (by - 26)
-            d = max(1.0, math.hypot(dx, dy))
-            px, py = dx / d * 2.6, dy / d * 2.6
-        closed = (self._happy > 0) or (self._blink <= 0)
+            dx, dy2 = near["x"] - fx, near["y"] - (by - 26 * fs)
+            d = max(1.0, math.hypot(dx, dy2))
+            px, py = dx / d * 2.6, dy2 / d * 2.6
+        closed = eating or (self._blink <= 0)
         for sx in (-21, 21):
             ex, ey = sx, -26
             if closed:
                 path = QtGui.QPainterPath()
-                if self._happy > 0:
+                if eating:
                     path.moveTo(ex - 9, ey + 3)
                     path.cubicTo(ex - 5, ey - 8, ex + 5, ey - 8, ex + 9, ey + 3)
                 else:
@@ -1872,15 +1912,20 @@ class _FrogGame(QtWidgets.QWidget):
         p.setBrush(ch)
         for sx in (-38, 38):
             p.drawEllipse(QtCore.QPointF(sx, 4), 8.5, 5.5)
-        # 张开的笑嘴
-        mw = 17.0 if self._happy <= 0 else 19.5
-        mh = 20.0 if self._happy <= 0 else 24.0
+        # 嘴巴：平时张嘴微笑；进食时快速开合「咀嚼」
+        if eating:
+            k = 1.0 - max(0.0, self._eat_t) / self.EAT_T
+            open_k = 0.5 + 0.5 * math.cos(k * math.pi * 4.0)   # 0→1 来回两次
+            mw = 16.5 + 2.5 * open_k
+            mh = 11.0 + 17.0 * open_k
+        else:
+            mw, mh = 17.0, 20.0
         mouth = QtGui.QPainterPath()
         mouth.moveTo(-mw, 0)
         mouth.quadTo(0, 4, mw, 0)
         mouth.cubicTo(mw * 0.86, mh, -mw * 0.86, mh, -mw, 0)
         mouth.closeSubpath()
-        p.setPen(self._pen(pal["out"], 2.6))
+        p.setPen(self._pen(pal["out"], 2.9))
         p.setBrush(QtGui.QColor(pal["mouth"]))
         p.drawPath(mouth)
         p.setPen(QtCore.Qt.NoPen)
@@ -1890,51 +1935,151 @@ class _FrogGame(QtWidgets.QWidget):
 
     def _draw_tongue(self, p, fx, by):
         pal = self.pal
-        tx, ty, _life = self._tongue
-        x0, y0 = fx, by + 10
+        tx, ty, life, dur = self._tongue
+        x0, y0 = fx, by + 10 * self.FS
+        # 伸出→收回：e 从 0 到 1 再回到 0
+        e = math.sin(math.pi * max(0.0, min(1.0, 1.0 - life / max(0.01, dur))))
+        cx = x0 + (tx - x0) * e
+        cy = y0 + (ty - y0) * e
         p.setBrush(QtCore.Qt.NoBrush)
-        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 10.0, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
-        p.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(tx, ty))
-        p.setPen(QtGui.QPen(QtGui.QColor(pal["tongue"]), 5.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
-        p.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(tx, ty))
-        p.setPen(self._pen(pal["out"], 2.2))
-        p.setBrush(QtGui.QColor(pal["tongue"]))
-        p.drawEllipse(QtCore.QPointF(tx, ty), 5.5, 5.5)
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 8.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(cx, cy))
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["tongue"]), 4.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(cx, cy))
+        if e > 0.55:
+            p.setPen(self._pen(pal["out"], 2.0))
+            p.setBrush(QtGui.QColor(pal["tongue"]))
+            p.drawEllipse(QtCore.QPointF(cx, cy), 4.8, 4.8)
 
-    # ---- 绘制：萤火虫
+    # ---- 绘制：飞虫
     def _draw_bug(self, p, b):
-        pal = self.pal
+        kind = b["kind"]
         s = b["size"]
         p.save()
         p.translate(b["x"], b["y"])
+        if b["vx"] < 0:
+            p.scale(-1, 1)            # 向左飞时整体镜像，让头朝前进方向
+        flap = 0.55 + 0.45 * abs(math.sin(self._t * 22 + b["ph"]))
+        if kind == "fire":
+            self._draw_firefly(p, b, s, flap)
+        elif kind == "mosq":
+            self._draw_mosquito(p, b, s, flap)
+        else:
+            self._draw_fly(p, b, s, flap)
+        p.restore()
+
+    def _draw_fly(self, p, b, s, flap):
+        """苍蝇：灰蓝色圆滚滚的身体 + 背部条纹 + 大眼睛，+1。"""
+        pal = self.pal
+        wcol = QtGui.QColor(pal["wing"])
+        wcol.setAlpha(205)
+        for rot, ox in ((-28, -3.5), (26, 2.5)):
+            p.save()
+            p.translate(ox * s, -7 * s)
+            p.rotate(rot)
+            p.setPen(self._pen(pal["out"], 1.5))
+            p.setBrush(wcol)
+            p.drawEllipse(QtCore.QPointF(0, -3.5 * s * flap), 6.2 * s, 5.2 * s * flap)
+            p.restore()
+        body = QtCore.QRectF(-8.8 * s, -6.4 * s, 17.6 * s, 12.8 * s)
+        p.setPen(self._pen(pal["out"], 2.0))
+        p.setBrush(QtGui.QColor(pal["fly_body"]))
+        p.drawEllipse(body)
+        # 背部条纹（裁剪在身体内）
+        p.save()
+        clip = QtGui.QPainterPath()
+        clip.addEllipse(body)
+        p.setClipPath(clip)
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["fly_stripe"]), 2.2 * s, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        for ox in (-4.4, -0.8):
+            p.drawLine(QtCore.QPointF(ox * s, -7 * s), QtCore.QPointF((ox + 1.4) * s, 7 * s))
+        p.restore()
+        # 大眼睛
+        for ey in (-2.7, 2.4):
+            p.setPen(self._pen(pal["out"], 1.5))
+            p.setBrush(QtGui.QColor("#ffffff"))
+            p.drawEllipse(QtCore.QPointF(4.4 * s, ey * s), 2.9 * s, 2.9 * s)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(pal["out"]))
+            p.drawEllipse(QtCore.QPointF(5.3 * s, ey * s), 1.35 * s, 1.35 * s)
+
+    def _draw_mosquito(self, p, b, s, flap):
+        """蚊子：橙粉色细长身体 + 长针口器 + 细腿，飞得稍快，+2。"""
+        pal = self.pal
+        # 细腿
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 1.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.setBrush(QtCore.Qt.NoBrush)
+        for x0, x1 in ((-3.0, -5.5), (0.0, 0.0), (3.0, 5.5)):
+            p.drawLine(QtCore.QPointF(x0 * s, 2.2 * s), QtCore.QPointF(x1 * s, 8.6 * s))
+        # 窄翅膀
+        wcol = QtGui.QColor(pal["wing"])
+        wcol.setAlpha(195)
+        for rot, ox in ((-24, -3.5), (20, 2.0)):
+            p.save()
+            p.translate(ox * s, -6 * s)
+            p.rotate(rot)
+            p.setPen(self._pen(pal["out"], 1.4))
+            p.setBrush(wcol)
+            p.drawEllipse(QtCore.QPointF(0, -2.2 * s * flap), 7.2 * s, 2.8 * s * flap)
+            p.restore()
+        # 细长身体 + 尾针
+        p.setPen(self._pen(pal["out"], 2.0))
+        p.setBrush(QtGui.QColor(pal["mosq_body"]))
+        p.drawEllipse(QtCore.QPointF(-1.5 * s, 0), 8.2 * s, 3.6 * s)
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 1.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(-9.2 * s, 0), QtCore.QPointF(-12.5 * s, -1.0 * s))
+        # 头 + 眼睛
+        p.setPen(self._pen(pal["out"], 1.8))
+        p.setBrush(QtGui.QColor(pal["mosq_head"]))
+        p.drawEllipse(QtCore.QPointF(7.4 * s, -0.4 * s), 3.6 * s, 3.4 * s)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor("#ffffff"))
+        p.drawEllipse(QtCore.QPointF(8.6 * s, -1.4 * s), 1.9 * s, 1.9 * s)
+        p.setBrush(QtGui.QColor(pal["out"]))
+        p.drawEllipse(QtCore.QPointF(9.2 * s, -1.4 * s), 1.0 * s, 1.0 * s)
+        # 长针口器 + 触角
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(10.4 * s, 0.8 * s), QtCore.QPointF(17.2 * s, 2.0 * s))
+        p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 1.3, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(6.6 * s, -3.4 * s), QtCore.QPointF(5.6 * s, -6.8 * s))
+        p.drawLine(QtCore.QPointF(7.6 * s, -3.6 * s), QtCore.QPointF(8.4 * s, -6.6 * s))
+
+    def _draw_firefly(self, p, b, s, flap):
+        """萤火虫：发光的黄色小圆虫 + 星芒，飞得最快、出现最少，+5。"""
+        pal = self.pal
         # 光晕
-        rg = QtGui.QRadialGradient(0, 0, 20 * s)
+        rg = QtGui.QRadialGradient(0, 0, 22 * s)
         c = QtGui.QColor(pal["bug_glow"])
-        c.setAlpha(125)
+        c.setAlpha(155)
         rg.setColorAt(0.0, c)
         c2 = QtGui.QColor(pal["bug_glow"])
         c2.setAlpha(0)
         rg.setColorAt(1.0, c2)
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(QtGui.QBrush(rg))
-        p.drawEllipse(QtCore.QPointF(0, 0), 20 * s, 20 * s)
+        p.drawEllipse(QtCore.QPointF(0, 0), 22 * s, 22 * s)
+        # 小星芒
+        tw = 0.5 + 0.5 * math.sin(self._t * 6 + b["ph"])
+        scol = QtGui.QColor("#ffffff")
+        scol.setAlpha(int(150 + 100 * tw))
+        p.setBrush(scol)
+        p.drawPath(self._star(-13 * s, -10 * s, 3.4 * s + 1.2 * s * tw))
+        p.drawPath(self._star(13 * s, 9 * s, 3.0 * s + 1.0 * s * tw))
         # 翅膀
-        flap = 0.55 + 0.45 * abs(math.sin(self._t * 20 + b["ph"]))
         wcol = QtGui.QColor("#ffffff")
         wcol.setAlpha(205)
-        wpen = self._pen(pal["out"], 1.6)
         for sx in (-1, 1):
             p.save()
             p.translate(sx * 4.5 * s, -5.5 * s)
             p.rotate(sx * 28)
-            p.setPen(wpen)
+            p.setPen(self._pen(pal["out"], 1.6))
             p.setBrush(wcol)
             p.drawEllipse(QtCore.QPointF(0, -4 * s * flap), 5.5 * s, 5.5 * s * flap)
             p.restore()
         # 圆滚滚的身体
         p.setPen(self._pen(pal["out"], 2.0))
         p.setBrush(QtGui.QColor(pal["bug"]))
-        p.drawEllipse(QtCore.QPointF(0, 0), 7.2 * s, 6.6 * s)
+        p.drawEllipse(QtCore.QPointF(0, 0), 7.4 * s, 6.8 * s)
         # 小眼睛 + 微笑
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(QtGui.QColor(pal["out"]))
@@ -1951,12 +2096,11 @@ class _FrogGame(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(QtGui.QColor(pal["out"]), 1.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
             p.setBrush(QtCore.Qt.NoBrush)
             p.drawPath(path)
-        p.restore()
 
     def _draw_pops(self, p):
         pal = self.pal
         for x, y, life in self._pops:
-            k = 1.0 - max(0.0, life) / 0.35
+            k = 1.0 - max(0.0, life) / 0.36
             col = QtGui.QColor(pal["out"])
             col.setAlpha(int(160 * (1 - k)))
             p.setBrush(QtCore.Qt.NoBrush)
@@ -1974,17 +2118,18 @@ class _FrogGame(QtWidgets.QWidget):
 
     def _draw_floats(self, p):
         pal = self.pal
-        for x, y, s, life in self._floats:
-            a = max(0.0, min(1.0, life / 0.6))
-            f = self._font(21, True)
+        for x, y, s, life, kind in self._floats:
+            a = max(0.0, min(1.0, life / 0.7))
+            f = self._font(25, True)
             fm = QtGui.QFontMetricsF(f)
             tw = fm.horizontalAdvance(s)
             path = QtGui.QPainterPath()
-            path.addText(x - tw / 2.0, y + 7, f, s)
+            path.addText(x - tw / 2.0, y + 8, f, s)
             oc = QtGui.QColor(pal["out"])
             oc.setAlpha(int(255 * a))
-            p.setPen(QtGui.QPen(oc, 2.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
-            fc = QtGui.QColor(pal["plus"])
+            p.setPen(QtGui.QPen(oc, 2.0, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            fill = {"fly": "#ffffff", "mosq": "#ffb199", "fire": "#ffd166"}.get(kind, pal["plus"])
+            fc = QtGui.QColor(fill)
             fc.setAlpha(int(255 * a))
             p.setBrush(fc)
             p.drawPath(path)
@@ -2046,7 +2191,7 @@ class _FrogGame(QtWidgets.QWidget):
         p.setClipPath(clip)
         self._draw_sky(p, w, h)
         self._draw_water(p, w, h)
-        fx, by = self._frog_x, 166.0
+        fx, by = self.FX, self.BY
         self._draw_pads(p, fx, by)
         self._draw_frog(p, fx, by)
         if self._tongue:
@@ -2520,6 +2665,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         # 主题 / 侧栏收起状态要先定下来：下面构建控件时要用配色和宽度
         cfg = (api("/api/prefs") or {}).get("prefs") or {}
         self._theme = cfg.get("theme") or "dark"
+        # 全局主题标记要在建控件之前同步：card() 等模块级函数构建时会读取它
+        global CURRENT_THEME
+        CURRENT_THEME = self._theme
         self._nav_collapsed = bool(cfg.get("navCollapsed"))
         # 战绩矩阵隐藏的模式（按 modeLabel，如「海克斯大乱斗」「极地大乱斗」）
         self._hide_modes = set(cfg.get("hideModes") or [])
@@ -3532,7 +3680,13 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         self.more_btn = QtWidgets.QPushButton("加载更多")
         self.more_btn.setObjectName("ghost")
         self.more_btn.clicked.connect(lambda: self.load_matches(False))
+        self.more_btn.hide()          # 有可加载的对局时才显示，空列表时不出现突兀的按钮框
         lv.addWidget(self.more_btn)
+        self.more_end = QtWidgets.QLabel("— 没有更多战绩了 —")
+        self.more_end.setObjectName("sub")
+        self.more_end.setAlignment(Qt.AlignCenter)
+        self.more_end.hide()
+        lv.addWidget(self.more_end)
         left.setFixedWidth(336)
         body.addWidget(left)
 
@@ -4371,6 +4525,17 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         CURRENT_THEME = self._theme
         c = THEMES.get(self._theme, THEMES["dark"])
         self.setStyleSheet(qss(self._font_family, self._theme))
+        # 悬停提示（QToolTip）是独立顶层窗口，主窗口样式表管不到它，单独设到 QApplication 上
+        try:
+            _app = QtWidgets.QApplication.instance()
+            if _app is not None:
+                _app.setStyleSheet(
+                    "QToolTip{background:%(card)s;color:%(text)s;border:1px solid %(border)s;"
+                    "border-radius:8px;padding:6px 10px;font-size:12px;font-family:'%(ff)s';}"
+                    % {"card": c["card"], "text": c["text"], "border": c["border"],
+                       "ff": self._font_family})
+        except Exception:
+            pass
         # 窗口描边 + 自绘标题栏（失焦时也保持主题配色，仅标题文字变淡）
         if hasattr(self, "_win_root"):
             self._win_root.setStyleSheet(
@@ -5641,12 +5806,19 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if not self._hist_games:
             self.load_matches(True)
 
-    def _set_more_state(self, has_more: bool):
+    def _set_more_state(self, has_more: bool, has_any: bool = None):
+        """加载更多按钮：还有更多→显示按钮；已加载完→只显示一行淡字；列表为空→都隐藏。"""
         btn = getattr(self, "more_btn", None)
+        end = getattr(self, "more_end", None)
         if btn is None:
             return
+        if has_any is None:
+            has_any = bool(self._hist_games)
         btn.setEnabled(bool(has_more))
-        btn.setText("加载更多" if has_more else "没有更多战绩了")
+        btn.setText("加载更多")
+        btn.setVisible(bool(has_more))
+        if end is not None:
+            end.setVisible(bool(has_any and not has_more))
 
     def load_matches(self, reset=True):
         if self._matches_busy:
@@ -5663,17 +5835,17 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             games = d.get("games") or []
             if reset:
                 self._hist_games = list(games)
-                self._set_more_state(len(games) >= count)
+                self._set_more_state(len(games) >= count, bool(self._hist_games))
             else:
                 have = {g.get("gameId") for g in self._hist_games}
                 fresh = [g for g in games if g.get("gameId") not in have]
                 if not fresh:
                     # 没有新对局（或客户端只给最近 20 场）→ 明确提示，不再重复追加
-                    self._set_more_state(False)
+                    self._set_more_state(False, bool(self._hist_games))
                     self.toast.show_msg("没有更多战绩了")
                     return
                 self._hist_games = self._hist_games + fresh
-                self._set_more_state(len(fresh) >= count)
+                self._set_more_state(len(fresh) >= count, bool(self._hist_games))
             self._hist_offset = len(self._hist_games)
             self.render_matches()
 
@@ -6113,7 +6285,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "name": pl.get("name"), "tag": pl.get("tag"), "level": pl.get("level")})
         self._hist_games = d.get("games") or []
         self._hist_offset = len(self._hist_games)
-        self._set_more_state(len(self._hist_games) >= 20)
+        self._set_more_state(len(self._hist_games) >= 20, bool(self._hist_games))
         self._search_mode = True
         self._detail_puuid = pl.get("puuid") or ""
         self._open_q = q
