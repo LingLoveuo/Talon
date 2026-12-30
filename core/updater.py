@@ -112,6 +112,12 @@ def check_update() -> dict:
                 "error": "还没有配置更新源地址"}
     try:
         feed = _parse_feed(_fetch_json(url))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            # 仓库还没有发布过 Release：当作「已是最新」处理
+            return {"ok": True, "current": cur, "latest": cur, "hasUpdate": False,
+                    "notes": "", "url": "", "sha256": ""}
+        return {"ok": False, "current": cur, "error": "检查更新失败：%s" % _short_err(e)}
     except Exception as e:
         return {"ok": False, "current": cur, "error": "检查更新失败：%s" % _short_err(e)}
     if not feed or not feed.get("version"):
