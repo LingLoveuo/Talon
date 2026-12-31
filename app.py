@@ -60,7 +60,7 @@ _CHAMP_LOCK = {"gid": None, "map": {}}
 # 单个玩家的资料+近 8 场（按 summonerId 缓存）。
 # 没有它时每次重建都要为 10 个人各拉 10 多次 LCU 接口，界面会卡住好几秒。
 _PLAYER_CACHE: dict = {}
-_PLAYER_TTL = 240
+_PLAYER_TTL = 120
 
 # ---------------- 房间自动踢人（仅自己是房主时生效）
 
@@ -402,7 +402,7 @@ def _pack_player_row(client, m: dict, champ_map: dict, now: float) -> dict:
 class GameMonitor(threading.Thread):
     """后台常驻监控线程：持续轮询 LCU，维护「状态快照」和「战绩矩阵快照」。
 
-    - 玩家资料/近期战绩走 _PLAYER_CACHE（240 秒），过期或新玩家都在线程池里慢慢拉，
+    - 玩家资料/近期战绩走 _PLAYER_CACHE（120 秒），过期或新玩家都在线程池里慢慢拉，
       监控线程本身永远不等网络，也不会把旧数据当成新数据；
     - 阶段、房间成员、选中的英雄、是否锁定、分路位置每轮（0.5 秒）都从 LCU 现读现覆盖，
       选人时点英雄/换英雄/锁定/换分路都能立刻反映到界面；
@@ -1499,30 +1499,13 @@ def _norm_game(game: dict, puuid: str | None, champ_map: dict, detail: bool = Fa
 
 def _recent_record(client, puuid: str, champ_map: dict, n: int = 10,
                    items: dict | None = None) -> dict:
-    # 优先走 SGP：match-v5 带 teamPosition（分路准确），LCU 列表没有这个字段，
-    # 只能靠 roleBoundItem/timeline 猜，做完分路任务后 roleBoundItem 变成鞋子就会猜错。
-    # SGP 单页最多 20 场：要超过 20 场（矩阵一列拉 40 场，模式筛选后仍够铺满）就按 20 场一页翻。
-    games = []
+    # 战绩列表：SGP 为主（带 teamPosition，分路准确、支持翻页），
+    # 但 SGP 有延迟，刚打完的局要过一会儿才出现；LCU 的最近战绩（客户端「近期对局」同源）
+    # 更新更快，所以由 _match_list 用 LCU 把 SGP 还没同步的新局补到最前面。
     try:
-        off = 0
-        while len(games) < n:
-            page = _sgp_match_list(client, puuid, off, min(20, n - off)) or []
-            if not page:
-                break
-            have = {g.get("gameId") for g in games}
-            fresh = [g for g in page if g.get("gameId") not in have]
-            if not fresh:
-                break
-            games.extend(fresh)
-            if len(page) < 20:
-                break
-            off += 20
+        games, _src = _match_list(client, puuid, 0, n)
     except Exception:
-        pass
-    if not games:
-        data = client.matches(puuid, 0, n)
-        games = ((data or {}).get("games") or {}).get("games") or []
-    # 国服会忽略 endIndex 直接返回整页，这里自己截断
+        games = []
     games = games[:n]
     wins = 0
     rows = []
@@ -1639,7 +1622,7 @@ def _sgp_roles_of(client, puuid: str, game_id) -> dict:
     if not puuid:
         return {}
     now = time.time()
-    if now - _SGP_MISS.get(gid, 0) < 600:
+    if now - _SGP_MISS.get(gid, 0) < 60:
         return {}
     for off in (0, 20, 40):
         try:
@@ -1791,6 +1774,56 @@ def _sgp_match_list(client, puuid: str, offset: int, count: int):
         if g:
             out.append(g)
     return out
+
+
+def _lcu_recent(client, puuid: str, count: int = 20):
+    """LCU 的最近战绩（和客户端「近期对局」同源，刚打完的局比 SGP 先出现）。"""
+    if not puuid:
+        return []
+    try:
+        data = client.matches(puuid, 0, count) or {}
+        gs = ((data.get("games") or {}).get("games") or [])
+        return gs[:count]
+    except Exception:
+        return []
+
+
+def _match_list(client, puuid: str, offset: int = 0, count: int = 20):
+    """统一战绩列表（新→旧），返回 (games, source)。
+
+    SGP 支持任意翻页、分路准确，但有延迟：刚打完的局要过一两分钟才同步。
+    LCU 的最近 20 场和客户端「近期对局」同源、更新更及时，所以用 LCU 里比 SGP
+    最新一局还新的对局补到最前面，保证上一把能立刻出现在战绩里。
+    """
+    offset = max(0, int(offset or 0))
+    count = max(1, int(count or 20))
+    want = offset + count
+    sgp = []
+    try:
+        off = 0
+        while len(sgp) < want:
+            page = _sgp_match_list(client, puuid, off, 20) or []
+            if not page:
+                break
+            have = {g.get("gameId") for g in sgp}
+            fresh = [g for g in page if g.get("gameId") not in have]
+            if not fresh:
+                break
+            sgp.extend(fresh)
+            if len(page) < 20:
+                break
+            off += 20
+    except Exception:
+        sgp = []
+    lcu = _lcu_recent(client, puuid, 20)
+    if not sgp:
+        # SGP 不可用：退回 LCU（只有最近 20 场）
+        return lcu[offset:offset + count], "lcu"
+    newest = max((g.get("gameId") or 0) for g in sgp)
+    extra = [g for g in lcu if (g.get("gameId") or 0) > newest]
+    if extra:
+        extra.sort(key=lambda g: g.get("gameId") or 0, reverse=True)
+    return (extra + sgp)[offset:offset + count], "sgp"
 
 
 def _profile_payload(client, who: dict) -> dict:
@@ -2187,7 +2220,7 @@ class Handler(BaseHTTPRequestHandler):
         games = None
         source = "sgp"
         try:
-            games = _sgp_match_list(client, puuid, offset, count)
+            games, source = _match_list(client, puuid, offset, count)
         except Exception:
             games = None
         if games is None:
@@ -2229,11 +2262,12 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": False, "reason": "拿不到当前账号信息"}
         champ_map = client.champions()
         count = max(1, min(count, 50))
-        # 优先走国服 SGP（支持任意翻页）；不可用时退回 LCU（只给最近 20 场）
+        # 优先走国服 SGP（支持任意翻页）；不可用时退回 LCU（只给最近 20 场）。
+        # _match_list 会用 LCU 补上 SGP 还没同步的刚打完的局。
         games = None
         source = "sgp"
         try:
-            games = _sgp_match_list(client, puuid, offset, count)
+            games, source = _match_list(client, puuid, offset, count)
         except Exception:
             games = None
         if games is None:
