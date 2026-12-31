@@ -141,6 +141,41 @@ def rank_pixmap(tier: str, height: int = 22) -> QtGui.QPixmap | None:
     return pix
 
 
+_APP_PIX_CACHE: dict = {}
+
+
+def app_icon_pixmap(size: int, path: str = "") -> QtGui.QPixmap | None:
+    """按目标逻辑尺寸从 ICO 取最大帧（256）再平滑缩小，并按屏幕缩放比出图。
+
+    注意：QtGui.QPixmap("app.ico") 只会读到 16×16 那一帧，放大到 18/30px 会糊成一片；
+    必须走 QIcon 拿大帧再缩。
+    """
+    if not path:
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(base, "build", "app.ico")
+    if not path or not os.path.isfile(path):
+        return None
+    dpr = 1.0
+    try:
+        scr = QtWidgets.QApplication.primaryScreen()
+        if scr is not None:
+            dpr = float(scr.devicePixelRatio() or 1.0)
+    except Exception:
+        dpr = 1.0
+    px = max(1, int(round(size * dpr)))
+    key = (path, px, dpr)
+    if key in _APP_PIX_CACHE:
+        return _APP_PIX_CACHE[key]
+    ic = QtGui.QIcon(path)
+    src = ic.pixmap(256, 256)
+    if src is None or src.isNull():
+        return None
+    pix = src.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    pix.setDevicePixelRatio(dpr)
+    _APP_PIX_CACHE[key] = pix
+    return pix
+
+
 def _tier_text(tier: str, div: str = "") -> str:
     """段位中文名：DIAMOND + IV -> 璀璨钻石IV。未定级返回空串。"""
     t = (tier or "").upper()
@@ -1270,10 +1305,9 @@ class _TitleBar(QtWidgets.QFrame):
         self._icon.setAlignment(Qt.AlignCenter)
         self._icon.setStyleSheet("background:transparent;border:0;")
         if icon_path and os.path.isfile(icon_path):
-            pix = QtGui.QPixmap(icon_path)
-            if not pix.isNull():
-                self._icon.setPixmap(pix.scaled(18, 18, Qt.KeepAspectRatio,
-                                                Qt.SmoothTransformation))
+            pix = app_icon_pixmap(18, icon_path)
+            if pix is not None and not pix.isNull():
+                self._icon.setPixmap(pix)
         h.addWidget(self._icon)
         self._title = QtWidgets.QLabel(title)
         self._title.setStyleSheet("background:transparent;border:0;")
@@ -1444,6 +1478,150 @@ class _FramelessDialog(_FramelessMixin, QtWidgets.QDialog):
             tb = getattr(self, "_title_bar", None)
             if tb is not None:
                 tb.apply_theme(self._theme, self.isActiveWindow())
+
+
+class _TipBubble(QtWidgets.QWidget):
+    """自绘圆角悬停提示气泡。
+
+    系统 QToolTip 的顶层窗口是方形底，样式表圆角外会露出一圈方框；这里改成
+    透明窗口 + 自绘圆角卡片（带柔和投影），和主题配色保持一致。
+    """
+
+    MARGIN = 8      # 投影留白
+    PAD_X = 10
+    PAD_Y = 6
+    RADIUS = 8
+    MAX_W = 320
+
+    def __init__(self):
+        super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._text = ""
+        self._colors = None
+        self._family = ""
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+
+    def _font(self) -> QtGui.QFont:
+        f = QtGui.QFont(self._family) if self._family else QtGui.QFont(self.font())
+        f.setPixelSize(12)
+        return f
+
+    def _bubble_size(self) -> QtCore.QSize:
+        fm = QtGui.QFontMetricsF(self._font())
+        flags = int(Qt.TextWordWrap | Qt.AlignLeft)
+        br = fm.boundingRect(QtCore.QRectF(0, 0, self.MAX_W, 4000), flags, self._text or "")
+        tw = max(1, int(math.ceil(br.width())))
+        th = max(1, int(math.ceil(br.height())))
+        return QtCore.QSize(tw + self.PAD_X * 2 + 2 + self.MARGIN * 2,
+                            th + self.PAD_Y * 2 + 2 + self.MARGIN * 2)
+
+    def show_tip(self, text: str, gpos: QtCore.QPoint, theme: str, family: str):
+        self._text = text or ""
+        self._colors = THEMES.get(theme, THEMES["dark"])
+        self._family = family or ""
+        self._timer.stop()
+        self.setFixedSize(self._bubble_size())
+        self._place(gpos)
+        self.show()
+        self.raise_()
+        self.update()
+        self._timer.start(9000)
+
+    def _place(self, gpos: QtCore.QPoint):
+        scr = None
+        try:
+            scr = QtWidgets.QApplication.screenAt(gpos) or QtWidgets.QApplication.primaryScreen()
+        except Exception:
+            scr = None
+        avail = scr.availableGeometry() if scr is not None else QtCore.QRect(0, 0, 1920, 1080)
+        w, h = self.width(), self.height()
+        x = gpos.x() + 6
+        y = gpos.y() + 16
+        if x + w > avail.right():
+            x = max(avail.left(), gpos.x() - w + 6)
+        if y + h > avail.bottom():
+            y = max(avail.top(), gpos.y() - h + 4)
+        self.move(x, y)
+
+    def paintEvent(self, ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        c = self._colors or THEMES["dark"]
+        m = self.MARGIN
+        r = QtCore.QRectF(m, m, self.width() - 2 * m, self.height() - 2 * m)
+        # 柔和投影（两层半透明圆角矩形）
+        p.setPen(QtCore.Qt.NoPen)
+        for spread, dy, alpha in ((3.0, 2.0, 16), (1.5, 1.0, 22)):
+            p.setBrush(QtGui.QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(r.adjusted(-spread, -spread + dy, spread, spread + dy),
+                              self.RADIUS + spread, self.RADIUS + spread)
+        p.setBrush(QtGui.QColor(c["card"]))
+        p.setPen(QtGui.QPen(QtGui.QColor(c["border"]), 1))
+        p.drawRoundedRect(r, self.RADIUS, self.RADIUS)
+        p.setPen(QtGui.QColor(c["text"]))
+        p.setFont(self._font())
+        p.drawText(r.adjusted(self.PAD_X + 1, self.PAD_Y + 1, -self.PAD_X - 1, -self.PAD_Y - 1),
+                   int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap), self._text)
+        p.end()
+
+
+class _TipFilter(QtCore.QObject):
+    """全局事件过滤器：拦截所有 QToolTip 请求，统一用 _TipBubble 显示。"""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self._win = win
+        self._owner = None
+        self.bubble = _TipBubble()
+
+    def _hide(self):
+        self._owner = None
+        if self.bubble.isVisible():
+            self.bubble.hide()
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QtCore.QEvent.ToolTip:
+            txt = ""
+            try:
+                txt = obj.toolTip()
+            except Exception:
+                txt = ""
+            if txt:
+                self._owner = obj
+                self.bubble.show_tip(txt, ev.globalPos(),
+                                     getattr(self._win, "_theme", "dark"),
+                                     getattr(self._win, "_font_family", ""))
+                return True
+            self._hide()
+            return False
+        if t == QtCore.QEvent.Leave:
+            if obj is self._owner:
+                # 移到带提示控件的子控件上时不算离开
+                w = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+                keep = False
+                while w is not None:
+                    if w is obj:
+                        keep = True
+                        break
+                    w = w.parentWidget()
+                if not keep:
+                    self._hide()
+            return False
+        if t in (QtCore.QEvent.Hide, QtCore.QEvent.Close):
+            if obj is self._owner:
+                self._hide()
+            return False
+        if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.Wheel, QtCore.QEvent.KeyPress,
+                 QtCore.QEvent.ApplicationDeactivate, QtCore.QEvent.WindowDeactivate):
+            if self.bubble.isVisible():
+                self._hide()
+        return False
 
 
 class _FrogGame(QtWidgets.QWidget):
@@ -2570,6 +2748,11 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if icon_path and os.path.isfile(icon_path):
             self.setWindowIcon(QtGui.QIcon(icon_path))
         self.toast = Toast(self)
+        # 悬停提示统一走自绘圆角气泡（系统 QToolTip 会在圆角外露出一圈方框）
+        self._tip_filter = _TipFilter(self)
+        _app = QtWidgets.QApplication.instance()
+        if _app is not None:
+            _app.installEventFilter(self._tip_filter)
         # 图标缓存目录与后端 APP_DIR 一致（exe 旁的 data/）
         _base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
         self.icons = IconCache(os.path.join(_base, "data"))
@@ -2991,9 +3174,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         # 品牌：展开显示 Talon 文字；收起变成应用图标（点它切换）
         if col:
             ip = self._icon_path()
-            pix = QtGui.QPixmap(ip) if ip and os.path.isfile(ip) else None
+            pix = app_icon_pixmap(30, ip) if ip and os.path.isfile(ip) else None
             if pix is not None and not pix.isNull():
-                self._brand.setPixmap(pix.scaled(30, 30, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self._brand.setPixmap(pix)
                 self._brand.setText("")
             else:
                 self._brand.setText("T")
@@ -4534,6 +4717,11 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                     "border-radius:8px;padding:6px 10px;font-size:12px;font-family:'%(ff)s';}"
                     % {"card": c["card"], "text": c["text"], "border": c["border"],
                        "ff": self._font_family})
+        except Exception:
+            pass
+        # 主题切换时收起旧配色的提示气泡
+        try:
+            self._tip_filter.bubble.hide()
         except Exception:
             pass
         # 窗口描边 + 自绘标题栏（失焦时也保持主题配色，仅标题文字变淡）
