@@ -53,7 +53,7 @@ MODE_FALLBACK = {
 # 分路排序：上单 → 打野 → 中单 → 下路 → 辅助（选人/对局里按分路排，不再按楼层）
 _POS_ORDER = {"top": 0, "jungle": 1, "middle": 2, "bottom": 3, "utility": 4}
 _POLL_INTERVAL = 0.5          # 后台监控线程轮询 LCU 的间隔（秒）
-_RECENT_GAMES = 20            # 战绩矩阵每列拉取的近期场数（够铺满一列）
+_RECENT_GAMES = 40            # 战绩矩阵每列拉取的近期场数：界面会按「隐藏模式」筛选，多拉一些筛选后仍够铺满一列
 # 选人锁定的英雄记录：puuid / summonerId -> championId。
 # 选人时写入，进游戏后继续沿用（头像固定为英雄头像），回到房间或新开房间才清空。
 _CHAMP_LOCK = {"gid": None, "map": {}}
@@ -1500,12 +1500,25 @@ def _norm_game(game: dict, puuid: str | None, champ_map: dict, detail: bool = Fa
 def _recent_record(client, puuid: str, champ_map: dict, n: int = 10,
                    items: dict | None = None) -> dict:
     # 优先走 SGP：match-v5 带 teamPosition（分路准确），LCU 列表没有这个字段，
-    # 只能靠 roleBoundItem/timeline 猜，做完分路任务后 roleBoundItem 变成鞋子就会猜错
+    # 只能靠 roleBoundItem/timeline 猜，做完分路任务后 roleBoundItem 变成鞋子就会猜错。
+    # SGP 单页最多 20 场：要超过 20 场（矩阵一列拉 40 场，模式筛选后仍够铺满）就按 20 场一页翻。
     games = []
     try:
-        games = _sgp_match_list(client, puuid, 0, n) or []
+        off = 0
+        while len(games) < n:
+            page = _sgp_match_list(client, puuid, off, min(20, n - off)) or []
+            if not page:
+                break
+            have = {g.get("gameId") for g in games}
+            fresh = [g for g in page if g.get("gameId") not in have]
+            if not fresh:
+                break
+            games.extend(fresh)
+            if len(page) < 20:
+                break
+            off += 20
     except Exception:
-        games = []
+        pass
     if not games:
         data = client.matches(puuid, 0, n)
         games = ((data or {}).get("games") or {}).get("games") or []

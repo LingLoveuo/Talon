@@ -5625,8 +5625,10 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             col.addWidget(head)
             # 战绩铺满整列：先按模式筛选，再按当前高度算能放几条，有多少放多少（每条均分剩余高度）
             hide = getattr(self, "_hide_modes", None) or set()
-            games = [g for g in (p.get("games") or [])
+            raw_games = p.get("games") or []
+            games = [g for g in raw_games
                      if (g.get("modeLabel") or g.get("mode") or "其他") not in hide]
+            hidden_n = len(raw_games) - len(games)
             shown = games[:self._bp_fit_n()]
             cell_h = self._bp_cell_h()
             for g in shown:
@@ -5737,6 +5739,29 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                 for sub in gc.findChildren(QtWidgets.QWidget):
                     sub.setAttribute(Qt.WA_TransparentForMouseEvents, True)
                 col.addWidget(gc, 0)
+            # 被模式筛选隐藏掉的场次给个说明：否则整列空着 / 只剩一两场时看不出原因
+            if hidden_n > 0 and len(shown) < self._bp_fit_n():
+                hf = ClickFrame()
+                hf.setCursor(Qt.PointingHandCursor)
+                hf.setToolTip("点击调整模式筛选")
+                hf.setStyleSheet("QFrame{background:transparent;border:0;}")
+                hf.clicked.connect(self._open_mode_filter)
+                hl = QtWidgets.QVBoxLayout(hf)
+                hl.setContentsMargins(0, 0, 0, 0)
+                if not shown:
+                    htxt = "最近 %d 场均为已隐藏模式\n点这里调整筛选" % len(raw_games)
+                    hpad = "14px 4px"
+                else:
+                    htxt = "另有 %d 场已隐藏模式" % hidden_n
+                    hpad = "3px 0 0"
+                hint = QtWidgets.QLabel(htxt)
+                hint.setAlignment(Qt.AlignCenter)
+                hint.setWordWrap(True)
+                hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                hint.setStyleSheet("color:%s;font-size:%dpx;background:transparent;padding:%s;"
+                                   % (self._c("muted"), 11 if not shown else 10, hpad))
+                hl.addWidget(hint)
+                col.addWidget(hf)
             # 战绩不够就空着，贴顶排列
             col.addStretch(1)
             self.bp_cols.addWidget(cw, 1)
