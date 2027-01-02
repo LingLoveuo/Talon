@@ -148,6 +148,13 @@ _AUTO = {
     "locked": False,        # 本局是否已自动锁定
     "lock_tries": 0,
     "pick_retry": None,     # 轮到自己选人时重置预选失败记录的标记
+    # 预选 / 禁用发送后的确认状态：HTTP 2xx 不代表客户端一定生效，
+    # 要等下一次会话快照里看到结果才算成功，否则重发或换候选。
+    "pick_sent": None,      # 最近一次预选 PATCH 的候选英雄
+    "pick_sent_at": 0.0,
+    "ban_cand": None,       # 正在尝试禁用的候选英雄
+    "ban_sent_at": 0.0,
+    "ban_tries": 0,         # 同一候选已发送次数
 }
 
 
@@ -187,6 +194,19 @@ def _norm_auto_actions(v) -> dict:
         out["pickChampions"] = _norm_champ_ids(v.get("pickChampions"))
         out["banChampions"] = _norm_champ_ids(v.get("banChampions"))
     return out
+
+
+def _act_id(a) -> int | None:
+    """LCU 选人动作的 id：新版本字段名是 id，旧文档叫 actionId；注意 0 是合法值（自定义征召的 ban）。"""
+    if not isinstance(a, dict):
+        return None
+    v = a.get("id")
+    if v is None:
+        v = a.get("actionId")
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _auto_log(now: float, kind: str, text: str, ok: bool = True, code: int = 0) -> None:
@@ -364,6 +384,7 @@ def _pack_player_row(client, m: dict, champ_map: dict, now: float) -> dict:
                     "created": g["created"],
                     "kills": g["kills"], "deaths": g["deaths"], "assists": g["assists"],
                     "win": g["win"],
+                    "remake": bool(g.get("remake")),
                     "position": gpos,
                     "spells": gspells,
                 })
@@ -914,6 +935,11 @@ class GameMonitor(threading.Thread):
             _AUTO["locked"] = False
             _AUTO["lock_tries"] = 0
             _AUTO["pick_retry"] = None
+            _AUTO["pick_sent"] = None
+            _AUTO["pick_sent_at"] = 0.0
+            _AUTO["ban_cand"] = None
+            _AUTO["ban_sent_at"] = 0.0
+            _AUTO["ban_tries"] = 0
             keep = tried.get("accept")
             tried.clear()
             if keep:
@@ -934,6 +960,11 @@ class GameMonitor(threading.Thread):
             _AUTO["locked"] = False
             _AUTO["lock_tries"] = 0
             _AUTO["pick_retry"] = None
+            _AUTO["pick_sent"] = None
+            _AUTO["pick_sent_at"] = 0.0
+            _AUTO["ban_cand"] = None
+            _AUTO["ban_sent_at"] = 0.0
+            _AUTO["ban_tries"] = 0
             keep = tried.get("accept")
             tried.clear()
             if keep:
@@ -991,7 +1022,16 @@ class GameMonitor(threading.Thread):
         except (TypeError, ValueError):
             left_ms = None
 
-        # ---------- 自动预选英雄（my-selection 只改悬停，不锁定）
+        # ---------- 自动预选英雄（只预选不锁定）
+        # 新版本 LCU 的 my-selection PATCH 只接受皮肤/技能字段，带 championId 会返回 204 但
+        # 不生效；预选要 PATCH 自己的选人动作 actions/{id}（championId + completed=false）。
+        # 而且 2xx 只代表请求被接受，最终以会话快照里是否出现该英雄为准，没生效每秒重发。
+        my_cid = int((my_cell or {}).get("championId") or 0)
+        my_intent = int((my_cell or {}).get("championPickIntent") or 0)
+        my_pick_cid = int((my_pick or {}).get("championId") or 0)
+        pick_act = my_pick or next((a for a in my_picks if not a.get("completed")), None)
+        pick_aid = _act_id(pick_act)
+        pick_act_cid = int((pick_act or {}).get("championId") or 0)
         if not cfg["pickEnabled"]:
             st["pick"] = "已关闭"
         elif done_pick:
@@ -999,12 +1039,13 @@ class GameMonitor(threading.Thread):
             st["pick"] = "已锁定 " + _champ_name(champ_map, done_pick.get("championId"))
         elif not cfg["pickChampions"]:
             st["pick"] = "未配置预选英雄"
-        elif my_cell and my_cell.get("championId"):
-            st["pick"] = "已预选 " + _champ_name(champ_map, my_cell.get("championId"))
+        elif my_cid or my_pick_cid or pick_act_cid:
+            st["pick"] = "已预选 " + _champ_name(champ_map, my_cid or my_pick_cid or pick_act_cid)
         else:
             # 轮到自己真正选人时，允许对之前失败的候选再试一次
-            if my_pick and _AUTO["pick_retry"] != my_pick.get("actionId"):
-                _AUTO["pick_retry"] = my_pick.get("actionId")
+            if my_pick and _AUTO["pick_retry"] != pick_aid:
+                _AUTO["pick_retry"] = pick_aid
+                _AUTO["pick_sent"] = None
                 for k in [k for k, v in tried.items()
                           if k.startswith("pick:") and v == "fail"]:
                     tried.pop(k, None)
@@ -1016,7 +1057,7 @@ class GameMonitor(threading.Thread):
             else:
                 cand = None
                 for cid in cfg["pickChampions"]:
-                    if cid in used or tried.get(f"pick:{cid}"):
+                    if cid in used or tried.get(f"pick:{cid}") == "fail":
                         continue
                     cand = cid
                     break
@@ -1027,26 +1068,52 @@ class GameMonitor(threading.Thread):
                         st["pick"] = "没有可用英雄"
                 else:
                     name = _champ_name(champ_map, cand)
-                    code, _ = client.patch(
-                        "/lol-champ-select/v1/session/my-selection", {"championId": cand})
-                    if code in (200, 204):
-                        tried[f"pick:{cand}"] = "ok"
+                    if my_intent == cand:
+                        # 客户端只记录了“预选意图”也算生效
                         st["pick"] = "已预选 " + name
-                        _auto_log(now, "pick", f"已预选 {name}", True, code)
                     else:
-                        tried[f"pick:{cand}"] = "fail"
-                        st["pick"] = f"预选失败({code or '无响应'})"
-                        _auto_log(now, "pick", f"预选 {name} 失败（{code or '无响应'}）",
-                                  False, code)
+                        sent = _AUTO["pick_sent"]
+                        since = now - (_AUTO["pick_sent_at"] or 0)
+                        if sent == cand and since < 1.0:
+                            st["pick"] = "预选中…"
+                        else:
+                            code = 0
+                            if pick_aid is not None:
+                                code, _ = client.patch(
+                                    f"/lol-champ-select/v1/session/actions/{pick_aid}",
+                                    {"championId": cand, "completed": False})
+                            if code not in (200, 204):
+                                # 没有选人动作（或动作 PATCH 不被支持）时退回旧接口
+                                code, _ = client.patch(
+                                    "/lol-champ-select/v1/session/my-selection",
+                                    {"championId": cand})
+                            if code in (200, 204):
+                                first = (sent != cand)
+                                _AUTO["pick_sent"] = cand
+                                _AUTO["pick_sent_at"] = now
+                                st["pick"] = "预选中…"
+                                if first:
+                                    _auto_log(now, "pick",
+                                              f"已发送预选 {name}（等待客户端生效）", True, code)
+                            else:
+                                tried[f"pick:{cand}"] = "fail"
+                                _AUTO["pick_sent"] = None
+                                st["pick"] = f"预选失败({code or '无响应'})"
+                                _auto_log(now, "pick",
+                                          f"预选 {name} 失败（{code or '无响应'}）", False, code)
 
         # ---------- 自动禁用英雄（ban）
         if not cfg["banEnabled"]:
             st["ban"] = "已关闭"
         elif done_ban:
             _AUTO["ban_at"] = None
+            _AUTO["ban_cand"] = None
+            _AUTO["ban_tries"] = 0
             st["ban"] = "已禁用 " + _champ_name(champ_map, done_ban.get("championId"))
         elif not my_ban:
             _AUTO["ban_at"] = None
+            _AUTO["ban_cand"] = None
+            _AUTO["ban_tries"] = 0
             if not cfg["banChampions"]:
                 st["ban"] = "未配置禁用英雄"
             elif my_bans and all(a.get("completed") for a in my_bans):
@@ -1064,40 +1131,68 @@ class GameMonitor(threading.Thread):
             if waited < cfg["banDelay"]:
                 st["ban"] = f"延迟中 {max(0.0, cfg['banDelay'] - waited):.1f}s"
             else:
-                cand = None
-                for cid in cfg["banChampions"]:
-                    if cid in used or tried.get(f"ban:{cid}"):
-                        continue
-                    cand = cid
-                    break
-                if cand is None:
-                    st["ban"] = "没有可禁用的英雄"
+                aid = _act_id(my_ban)
+                prev = _AUTO["ban_cand"]
+                prev_since = now - (_AUTO["ban_sent_at"] or 0)
+                if prev and prev_since < 0.9:
+                    # 刚发过请求，等下一轮会话快照确认（生效后 done_ban 会走上面的成功分支）
+                    st["ban"] = "禁用中…"
                 else:
-                    name = _champ_name(champ_map, cand)
-                    # LCU 的 action 对象里字段名是 id（旧版文档里才叫 actionId）
-                    aid = my_ban.get("id") or my_ban.get("actionId")
-                    if not aid:
+                    if prev:
+                        # 0.9 秒后动作还没完成：重发；连续 3 次仍无效就换下一个候选
+                        _AUTO["ban_tries"] = int(_AUTO["ban_tries"] or 0) + 1
+                        if _AUTO["ban_tries"] >= 3:
+                            tried[f"ban:{prev}"] = "fail"
+                            _auto_log(now, "ban",
+                                      f"禁用 {_champ_name(champ_map, prev)} 未生效，换下一个候选",
+                                      False, 0)
+                            _AUTO["ban_cand"] = None
+                            _AUTO["ban_tries"] = 0
+                    cand = None
+                    for cid in cfg["banChampions"]:
+                        if cid in used or tried.get(f"ban:{cid}") == "fail":
+                            continue
+                        cand = cid
+                        break
+                    if cand is None:
+                        st["ban"] = ("没有可禁用的英雄"
+                                     if not any(tried.get(f"ban:{c}") for c in cfg["banChampions"])
+                                     else "禁用失败")
+                    elif aid is None:
                         st["ban"] = "等待禁用回合"
                     else:
+                        name = _champ_name(champ_map, cand)
+                        first = (_AUTO["ban_cand"] != cand)
+                        if first:
+                            _AUTO["ban_cand"] = cand
+                            _AUTO["ban_tries"] = 0
+                        # 新版本客户端支持 PATCH 里直接 completed=true 一步完成；
+                        # 不支持时退回“先选英雄再 POST complete”两步法
                         code, _ = client.patch(
                             f"/lol-champ-select/v1/session/actions/{aid}",
-                            {"championId": cand})
-                        if code in (200, 204):
-                            # 有的版本 PATCH 只选中不完成，再补一次 complete（失败忽略）
-                            try:
-                                client.post(
+                            {"championId": cand, "completed": True})
+                        code2 = 0
+                        if code not in (200, 204):
+                            code, _ = client.patch(
+                                f"/lol-champ-select/v1/session/actions/{aid}",
+                                {"championId": cand})
+                            if code in (200, 204):
+                                code2, _ = client.post(
                                     f"/lol-champ-select/v1/session/actions/{aid}/complete", {})
-                            except Exception:
-                                pass
-                            tried[f"ban:{cand}"] = "ok"
-                            used.add(cand)
-                            st["ban"] = "已禁用 " + name
-                            _auto_log(now, "ban", f"已禁用 {name}", True, code)
+                        _AUTO["ban_sent_at"] = now
+                        if code in (200, 204) and code2 in (0, 200, 204):
+                            st["ban"] = "禁用中…"
+                            if first:
+                                _auto_log(now, "ban",
+                                          f"已发送禁用 {name}（等待客户端确认）", True, code)
                         else:
                             tried[f"ban:{cand}"] = "fail"
-                            st["ban"] = f"禁用失败({code or '无响应'})"
-                            _auto_log(now, "ban", f"禁用 {name} 失败（{code or '无响应'}）",
-                                      False, code)
+                            _AUTO["ban_cand"] = None
+                            _AUTO["ban_tries"] = 0
+                            st["ban"] = f"禁用失败({code2 or code or '无响应'})"
+                            _auto_log(now, "ban",
+                                      f"禁用 {name} 失败（{code2 or code or '无响应'}）",
+                                      False, code2 or code)
 
         # ---------- 倒计时快结束时自动锁定预选英雄
         if not cfg["lockEnabled"]:
@@ -1137,33 +1232,33 @@ class GameMonitor(threading.Thread):
                 else:
                     name = _champ_name(champ_map, cid)
                     _AUTO["lock_tries"] += 1
-                    aid = my_pick.get("id") or my_pick.get("actionId")
-                    if not aid:
+                    aid = _act_id(my_pick)
+                    if aid is None:
                         st["lock"] = "等待选人回合"
                     else:
+                        # 新版本客户端支持 PATCH 里直接 completed=true 一步锁定；
+                        # 不支持时退回“先选英雄再 POST complete”两步法
                         code, _ = client.patch(
                             f"/lol-champ-select/v1/session/actions/{aid}",
-                            {"championId": cid})
-                        if code in (200, 204):
-                            # 选人动作要先选中英雄，再调 complete 才算锁定
-                            code2, _ = client.post(
-                                f"/lol-champ-select/v1/session/actions/{aid}/complete", {})
-                            if code2 in (200, 204):
-                                _AUTO["locked"] = True
-                                st["lock"] = "已锁定 " + name
-                                _auto_log(now, "lock", f"已锁定 {name}", True, code2)
-                            else:
-                                # PATCH 成功但 complete 失败：下一轮看 done_pick 是否其实已锁上
-                                st["lock"] = "锁定中…" if _AUTO["lock_tries"] < 3 else "锁定失败"
-                                if _AUTO["lock_tries"] >= 3:
-                                    _auto_log(now, "lock",
-                                              f"锁定 {name} 失败（{code2 or '无响应'}）",
-                                              False, code2)
+                            {"championId": cid, "completed": True})
+                        code2 = 0
+                        if code not in (200, 204):
+                            code, _ = client.patch(
+                                f"/lol-champ-select/v1/session/actions/{aid}",
+                                {"championId": cid})
+                            if code in (200, 204):
+                                code2, _ = client.post(
+                                    f"/lol-champ-select/v1/session/actions/{aid}/complete", {})
+                        if code in (200, 204) and code2 in (0, 200, 204):
+                            _AUTO["locked"] = True
+                            st["lock"] = "已锁定 " + name
+                            _auto_log(now, "lock", f"已锁定 {name}", True, code2 or code)
                         else:
-                            st["lock"] = f"锁定失败({code or '无响应'})"
+                            st["lock"] = "锁定中…" if _AUTO["lock_tries"] < 3 else "锁定失败"
                             if _AUTO["lock_tries"] >= 3:
                                 _auto_log(now, "lock",
-                                          f"锁定 {name} 失败（{code or '无响应'}）", False, code)
+                                          f"锁定 {name} 失败（{code2 or code or '无响应'}）",
+                                          False, code2 or code)
 
 
 _MONITOR = None
@@ -1541,6 +1636,21 @@ def _norm_game(game: dict, puuid: str | None, champ_map: dict, detail: bool = Fa
         })
 
     pos = _role_of(p, items) if rift else ""
+    # 重开局（/remake）：优先用官方的早期投降标志；LCU 摘要偶尔缺该字段，
+    # 用时长兜底（正常对局不会在 5 分钟内结束，重开一般 3 分钟左右）
+    remake = bool(game.get("gameEndedInEarlySurrender"))
+    if not remake:
+        for x in parts:
+            if x.get("gameEndedInEarlySurrender"):
+                remake = True
+                break
+    if not remake:
+        try:
+            dur_ms = float(game.get("gameDuration") or 0)
+        except (TypeError, ValueError):
+            dur_ms = 0.0
+        if 0 < dur_ms < 300000:
+            remake = True
     out = {
         "gameId": game.get("gameId"),
         "mode": game.get("gameMode"),
@@ -1554,6 +1664,7 @@ def _norm_game(game: dict, puuid: str | None, champ_map: dict, detail: bool = Fa
         "deaths": _stat(p, "deaths"),
         "assists": _stat(p, "assists"),
         "win": bool(_stat(p, "win", False)),
+        "remake": bool(remake),
         "cs": _stat(p, "totalMinionsKilled") + _stat(p, "neutralMinionsKilled"),
         "gold": _stat(p, "goldEarned"),
         "damage": _stat(p, "totalDamageDealtToChampions"),
@@ -1791,6 +1902,7 @@ def _sgp_to_lcu(g: dict):
             "spell2Id": p.get("spell2Id") or 0,
             "teamPosition": p.get("teamPosition") or "",
             "individualPosition": p.get("individualPosition") or "",
+            "gameEndedInEarlySurrender": bool(p.get("gameEndedInEarlySurrender")),
             "timeline": {"lane": p.get("lane") or "", "role": p.get("role") or ""},
             "stats": stats,
         })
@@ -1816,6 +1928,7 @@ def _sgp_to_lcu(g: dict):
         "queueId": g.get("queueId") or 0,
         "gameDuration": dur,
         "gameCreation": g.get("gameCreation") or 0,
+        "gameEndedInEarlySurrender": g.get("gameEndedInEarlySurrender"),
         "teams": g.get("teams") or [],
         "participants": lcu_parts,
         "participantIdentities": idents,

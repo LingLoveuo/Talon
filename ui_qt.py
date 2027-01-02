@@ -317,18 +317,29 @@ class _BpGameCell(QtWidgets.QWidget):
 
     原来一格要 9 个控件 + 3 个布局，50 格重建一次要 0.5 秒，界面明显卡顿；
     合成一个自绘控件后重建只要几十毫秒，观感保持不变。
+    result: "win" / "lose" / "remake"（重开局用白色中性底色，不显示输赢颜色）。
     """
     clicked = pyqtSignal()
 
-    def __init__(self, win: bool, champ_pix, date_s: str, mode_s: str, kda_s: str,
+    def __init__(self, result, champ_pix, date_s: str, mode_s: str, kda_s: str,
                  role_pix, spell_pixs, height: int, colors: dict, font_family: str,
                  tip: str = ""):
         super().__init__()
-        self._bg = colors["win"] if win else colors["lose"]
-        self._hov = colors["win_hover"] if win else colors["lose_hover"]
-        self._hi = colors["hi"]
-        self._text_col = colors["text"]
-        self._sub_col = colors["sub"]
+        res = result if result in ("win", "lose", "remake") else ("win" if result else "lose")
+        self._result = res
+        if res == "remake":
+            self._bg = colors["remake"]
+            self._hov = colors["remake_hover"]
+            self._hi = colors["remake_hi"]
+            self._text_col = colors["remake_text"]
+            self._sub_col = colors["remake_sub"]
+        else:
+            win = (res == "win")
+            self._bg = colors["win"] if win else colors["lose"]
+            self._hov = colors["win_hover"] if win else colors["lose_hover"]
+            self._hi = colors["hi"]
+            self._text_col = colors["text"]
+            self._sub_col = colors["sub"]
         self._champ = champ_pix
         self._date = date_s or ""
         self._mode = mode_s or ""
@@ -410,6 +421,85 @@ class _BpGameCell(QtWidgets.QWidget):
                 p.drawText(QtCore.QRectF(tx0, y, tw, lh),
                            int(Qt.AlignHCenter | Qt.AlignVCenter), txt)
             y += lh
+        p.end()
+
+
+class _AutoChampRow(QtWidgets.QWidget):
+    """自动操作英雄列表的一行：圆形头像 + 序号/名字。
+
+    悬停/选中只在圆形头像外画一圈细圆环，不画整行方框，避免白框高亮溢出圆框。
+    """
+
+    clicked = QtCore.pyqtSignal(int)
+
+    def __init__(self, row: int, text: str, pix, parent=None):
+        super().__init__(parent)
+        self.row = int(row)
+        self.text = text or ""
+        self.pix = pix
+        self.selected = False
+        self._hover = False
+        self.setFixedHeight(34)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("background:transparent;")
+
+    def set_selected(self, on: bool):
+        on = bool(on)
+        if on != self.selected:
+            self.selected = on
+            self.update()
+
+    def enterEvent(self, ev):
+        self._hover = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hover = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.clicked.emit(self.row)
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def paintEvent(self, ev):
+        c = THEMES.get(CURRENT_THEME, THEMES["dark"])
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        d = 26.0
+        x = 8.0
+        y = (h - d) / 2.0
+        rect = QtCore.QRectF(x, y, d, d)
+        if self.pix is not None and not self.pix.isNull():
+            p.drawPixmap(rect, self.pix, QtCore.QRectF(self.pix.rect()))
+        else:
+            p.setBrush(QtGui.QColor(c["list"]))
+            p.setPen(QtGui.QPen(QtGui.QColor(c["border"]), 1))
+            p.drawEllipse(rect)
+        # 只在圆形头像外描一圈（悬停=亮强调色，选中=强调色），不画整行方框
+        if self._hover or self.selected:
+            ring = QtGui.QColor(c["accent"] if self.selected else c["accent_hi"])
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QtGui.QPen(ring, 2))
+            p.drawEllipse(rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+        # 文字
+        f = QtGui.QFont(self.font())
+        f.setPixelSize(13)
+        f.setWeight(QtGui.QFont.DemiBold if (self._hover or self.selected)
+                    else QtGui.QFont.Normal)
+        p.setFont(f)
+        p.setPen(QtGui.QColor(c["accent"] if self.selected
+                              else (c["title"] if self._hover else c["text"])))
+        tx = x + d + 10
+        p.drawText(QtCore.QRectF(tx, 0, max(10.0, w - tx - 6), h),
+                   int(Qt.AlignVCenter | Qt.AlignLeft), self.text)
         p.end()
 
 
@@ -3602,8 +3692,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         wlv.setSpacing(8)
         self.auto_pick_list = QtWidgets.QListWidget()
         self.auto_pick_list.setFixedHeight(112)
-        self.auto_pick_list.setIconSize(QtCore.QSize(24, 24))
         self.auto_pick_list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.auto_pick_list.currentRowChanged.connect(
+            lambda r: self._sync_auto_list_sel("pick"))
         b_up = QtWidgets.QPushButton("上移")
         b_up.clicked.connect(lambda: self._on_auto_move("pick", -1))
         b_dn = QtWidgets.QPushButton("下移")
@@ -3632,7 +3723,8 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
 
         # 4) 自动禁用英雄
         r, h, _ = row_icon("自动禁用英雄",
-                           "轮到自己禁用（ban）时延迟片刻，按顺序禁用列表里第一个可用英雄",
+                           "轮到自己禁用（ban）时延迟片刻，按顺序禁用列表里第一个可用英雄；"
+                           "自定义征召/人机对局可能没有禁用回合",
                            "wrench", "#e05a6a")
         lb = QtWidgets.QLabel("延迟")
         lb.setObjectName("sub")
@@ -3660,8 +3752,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         wlv2.setSpacing(8)
         self.auto_ban_list = QtWidgets.QListWidget()
         self.auto_ban_list.setFixedHeight(112)
-        self.auto_ban_list.setIconSize(QtCore.QSize(24, 24))
         self.auto_ban_list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.auto_ban_list.currentRowChanged.connect(
+            lambda r: self._sync_auto_list_sel("ban"))
         b_up2 = QtWidgets.QPushButton("上移")
         b_up2.clicked.connect(lambda: self._on_auto_move("ban", -1))
         b_dn2 = QtWidgets.QPushButton("下移")
@@ -5409,8 +5502,29 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
     def _on_auto_changed(self, *_):
         self._save_auto()
 
+    def _auto_list_style(self, lst):
+        """列表去掉整行方框高亮/选中底色，只保留容器边框（高亮改由行内头像圆环负责）。"""
+        c = THEMES.get(self._theme, THEMES["dark"])
+        lst.setStyleSheet(
+            "QListWidget{background:%s;border:1px solid %s;border-radius:8px;"
+            "outline:0;padding:2px;}"
+            "QListWidget::item{background:transparent;border:0;padding:0;margin:0;}"
+            "QListWidget::item:hover{background:transparent;}"
+            "QListWidget::item:selected{background:transparent;border:0;}"
+            % (c["list"], c["border"]))
+
+    def _sync_auto_list_sel(self, kind):
+        lst = self.auto_pick_list if kind == "pick" else self.auto_ban_list
+        cur = lst.currentRow()
+        for i in range(lst.count()):
+            it = lst.item(i)
+            w = lst.itemWidget(it)
+            if w is not None and hasattr(w, "set_selected"):
+                w.set_selected(i == cur)
+
     def _fill_auto_list(self, kind):
         lst = self.auto_pick_list if kind == "pick" else self.auto_ban_list
+        self._auto_list_style(lst)
         key = "pickChampions" if kind == "pick" else "banChampions"
         ids = list((getattr(self, "_auto", None) or {}).get(key) or [])
         cur = lst.currentRow()
@@ -5420,17 +5534,25 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         lst.clear()
         for i, cid in enumerate(ids, 1):
             nm = names.get(cid) or ("英雄 %d" % cid)
-            it = QtWidgets.QListWidgetItem("%d. %s" % (i, nm))
-            it.setData(Qt.UserRole, cid)
+            pix = None
             if icons is not None:
-                pix = icons.pixmap(
-                    f"/lol-game-data/assets/v1/champion-icons/{cid}.png", 24)
-                if pix is not None:
-                    it.setIcon(QtGui.QIcon(pix))
+                raw = icons.pixmap(
+                    f"/lol-game-data/assets/v1/champion-icons/{cid}.png", 26)
+                if raw is not None:
+                    pix = _round_pixmap(raw, 26)
+            it = QtWidgets.QListWidgetItem()
+            it.setData(Qt.UserRole, cid)
+            it.setSizeHint(QtCore.QSize(120, 34))
             lst.addItem(it)
+            row = _AutoChampRow(i - 1, "%d. %s" % (i, nm), pix)
+            row.clicked.connect(lambda r, l=lst: l.setCurrentRow(r))
+            lst.setItemWidget(it, row)
         if 0 <= cur < lst.count():
             lst.setCurrentRow(cur)
+        elif lst.count():
+            lst.setCurrentRow(0)
         lst.blockSignals(False)
+        self._sync_auto_list_sel(kind)
 
     def _refresh_auto_ui(self):
         """把 _auto 配置同步到客户端页控件（不触发保存信号）。"""
@@ -5801,6 +5923,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "lose_hover": _hover_bg(_cl, self._theme),
             "hi": self._c("hi"), "lo": self._c("lo"),
             "text": self._c("text"), "sub": self._c("sub"),
+            # 重开局：白色中性底 + 深色字（深浅主题都用白底，和输赢色区分开）
+            "remake": "#ffffff", "remake_hover": "#eef0f3",
+            "remake_hi": "#c9ccd2", "remake_text": "#1f2023", "remake_sub": "#5a5d64",
         }
         compact = self._bp_compact_players()
         cell_h = self._bp_cell_h()
@@ -6040,7 +6165,8 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             except Exception:
                 date_s = ""
             cell = _BpGameCell(
-                bool(g.get("win")), cpix, date_s,
+                ("remake" if g.get("remake") else ("win" if g.get("win") else "lose")),
+                cpix, date_s,
                 g.get("modeLabel") or g.get("mode") or "",
                 "%s/%s/%s" % (g.get("kills"), g.get("deaths"), g.get("assists")),
                 rp, spell_pixs, cell_h, cell_colors,
@@ -6215,17 +6341,25 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             row = QtWidgets.QFrame()
             row.setObjectName("matchrow")
             win = bool(g.get("win"))
-            base = self._c("win") if win else self._c("lose")
-            hov = _hover_bg(base, self._theme)
-            qc = QtGui.QColor(base)
-            edge = (qc.lighter(118) if self._theme == "dark" else qc.darker(110)).name()
+            remake = bool(g.get("remake"))
+            if remake:
+                # 重开局：白色中性卡片，不显示输赢颜色
+                base, hov, edge = "#ffffff", "#eef0f3", "#c9ccd2"
+                fg, sub_c = "#1f2023", "#5a5d64"
+                bhi = blo = "#c9ccd2"
+            else:
+                base = self._c("win") if win else self._c("lose")
+                hov = _hover_bg(base, self._theme)
+                qc = QtGui.QColor(base)
+                edge = (qc.lighter(118) if self._theme == "dark" else qc.darker(110)).name()
+                fg, sub_c = self._c("text"), self._c("sub")
+                bhi, blo = self._c("hi"), self._c("lo")
             row.setStyleSheet(
                 "QFrame#matchrow{background:%s;border:1px solid %s;"
                 "border-radius:10px;}"
                 "QFrame#matchrow:hover{background:%s;border-top-color:%s;"
                 "border-left-color:%s;border-bottom-color:%s;border-right-color:%s;}"
-                % (base, edge, hov, self._c("hi"), self._c("hi"),
-                   self._c("lo"), self._c("lo")))
+                % (base, edge, hov, bhi, bhi, blo, blo))
             rl = QtWidgets.QHBoxLayout(row)
             rl.setContentsMargins(8, 5, 10, 5)
             rl.setSpacing(9)
@@ -6237,11 +6371,13 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             info = QtWidgets.QVBoxLayout()
             info.setSpacing(1)
             mlabel = g.get("modeLabel") or MODES.get(g.get("mode"), g.get("mode") or "")
+            if remake:
+                mlabel = "重开 · " + mlabel if mlabel else "重开"
             mm = QtWidgets.QLabel(mlabel)
-            mm.setStyleSheet("font-size:12px;font-weight:600;background:transparent;")
+            mm.setStyleSheet("font-size:12px;font-weight:600;background:transparent;"
+                             "color:%s;" % fg)
             cn = QtWidgets.QLabel(g.get("champion") or "")
-            cn.setStyleSheet("font-size:10px;color:%s;background:transparent;"
-                             % self._c("sub"))
+            cn.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
             info.addWidget(mm)
             info.addWidget(cn)
             rl.addLayout(info, 1)
@@ -6250,11 +6386,11 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             kv.setSpacing(1)
             kda = QtWidgets.QLabel("%s/%s/%s" %
                                    (g.get("kills"), g.get("deaths"), g.get("assists")))
-            kda.setStyleSheet("font-size:12px;font-weight:700;background:transparent;")
+            kda.setStyleSheet("font-size:12px;font-weight:700;background:transparent;"
+                              "color:%s;" % fg)
             kda.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             cs = QtWidgets.QLabel(_dur_text(g.get("duration")))
-            cs.setStyleSheet("font-size:10px;color:%s;background:transparent;"
-                             % self._c("sub"))
+            cs.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
             cs.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             kv.addWidget(kda)
             kv.addWidget(cs)
@@ -6269,8 +6405,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                 dtxt = ""
             dl = QtWidgets.QLabel(dtxt)
             dl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            dl.setStyleSheet("font-size:10px;color:%s;background:transparent;"
-                             % self._c("sub"))
+            dl.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
             rl.addWidget(dl)
             it = QtWidgets.QListWidgetItem(self.match_list)
             it.setSizeHint(QtCore.QSize(row.sizeHint().width(), 56))
@@ -6569,10 +6704,15 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             date_txt = "—"
         self.detail_head.setText(date_txt)
         self.detail_head.setStyleSheet("font-size:15px;font-weight:700;color:%s;" % c["title"])
-        self.detail_meta.setText("%s · %s · %s" %
-                                 ("胜利" if win else "失败", mode, dur_txt))
-        self.detail_meta.setStyleSheet("font-size:13px;font-weight:700;color:%s;" %
-                                       (c["win_text"] if win else c["lose_text"]))
+        if game.get("remake"):
+            self.detail_meta.setText("重开 · %s · %s" % (mode, dur_txt))
+            self.detail_meta.setStyleSheet("font-size:13px;font-weight:700;color:%s;" %
+                                           c["title"])
+        else:
+            self.detail_meta.setText("%s · %s · %s" %
+                                     ("胜利" if win else "失败", mode, dur_txt))
+            self.detail_meta.setStyleSheet("font-size:13px;font-weight:700;color:%s;" %
+                                           (c["win_text"] if win else c["lose_text"]))
         self.detail_sum.setText(
             "我的英雄    %s    ·    %s" %
             (game.get("champion") or "—",
