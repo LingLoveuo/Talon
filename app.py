@@ -981,15 +981,43 @@ class GameMonitor(threading.Thread):
         my_cell = next((m for m in my_team if m.get("cellId") == local), None)
 
         # 已被禁用 / 已选 / 正在选的英雄（避免预选和禁用撞到）
+        # 注意：自己的动作里的 championId 只是自己的预选/禁用尝试，不算“被占用”，
+        # 否则预选被 ban 后或禁用等待确认期间会把自己正在试的英雄当成不可用而乱跳。
         used = set()
+        banned = set()
         for a in actions:
-            cid = a.get("championId") or 0
-            if cid:
-                used.add(int(cid))
+            cid = int(a.get("championId") or 0)
+            if a.get("actorCellId") == local:
+                if a.get("type") == "ban" and a.get("completed") and cid > 0:
+                    used.add(cid)
+                    banned.add(cid)
+                continue
+            if cid > 0:
+                used.add(cid)
+                if a.get("type") == "ban" and a.get("completed"):
+                    banned.add(cid)
+        # 会话的 bans 列表也要算进来：对方/队友禁用掉的英雄在 actions 里可能是 -1 或空，
+        # 预选/禁用候选必须顺位到下一个
+        bans_info = cs.get("bans")
+        if isinstance(bans_info, dict):
+            ban_lists = (bans_info.get("myTeamBans") or [], bans_info.get("theirTeamBans") or [])
+        elif isinstance(bans_info, list):
+            ban_lists = (bans_info,)
+        else:
+            ban_lists = ()
+        for lst in ban_lists:
+            for v in lst or []:
+                try:
+                    cid = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if cid > 0:
+                    used.add(cid)
+                    banned.add(cid)
         for m in my_team + their_team:
-            cid = m.get("championId") or 0
-            if cid:
-                used.add(int(cid))
+            cid = int(m.get("championId") or 0)
+            if cid > 0:
+                used.add(cid)
 
         my_pick = None      # 当前轮到自己的选人动作
         my_ban = None       # 当前轮到自己的禁用动作
@@ -1032,6 +1060,19 @@ class GameMonitor(threading.Thread):
         pick_act = my_pick or next((a for a in my_picks if not a.get("completed")), None)
         pick_aid = _act_id(pick_act)
         pick_act_cid = int((pick_act or {}).get("championId") or 0)
+        cur_pick = my_cid or my_pick_cid or pick_act_cid
+        # 预选/悬停的英雄被禁用（或客户端残留旧值）时不算已预选：清掉发送记录，顺位下一个候选
+        if cur_pick and cur_pick in banned:
+            if _AUTO["pick_sent"] == cur_pick:
+                _AUTO["pick_sent"] = None
+            if not tried.get(f"pickban:{cur_pick}"):
+                tried[f"pickban:{cur_pick}"] = "1"
+                _auto_log(now, "pick",
+                          f"预选 {_champ_name(champ_map, cur_pick)} 已被禁用，顺位到下一个候选",
+                          True, 0)
+            if my_intent == cur_pick:
+                my_intent = 0
+            cur_pick = 0
         if not cfg["pickEnabled"]:
             st["pick"] = "已关闭"
         elif done_pick:
@@ -1039,8 +1080,8 @@ class GameMonitor(threading.Thread):
             st["pick"] = "已锁定 " + _champ_name(champ_map, done_pick.get("championId"))
         elif not cfg["pickChampions"]:
             st["pick"] = "未配置预选英雄"
-        elif my_cid or my_pick_cid or pick_act_cid:
-            st["pick"] = "已预选 " + _champ_name(champ_map, my_cid or my_pick_cid or pick_act_cid)
+        elif cur_pick:
+            st["pick"] = "已预选 " + _champ_name(champ_map, cur_pick)
         else:
             # 轮到自己真正选人时，允许对之前失败的候选再试一次
             if my_pick and _AUTO["pick_retry"] != pick_aid:
@@ -1137,6 +1178,10 @@ class GameMonitor(threading.Thread):
                 if prev and prev_since < 0.9:
                     # 刚发过请求，等下一轮会话快照确认（生效后 done_ban 会走上面的成功分支）
                     st["ban"] = "禁用中…"
+                elif prev and prev in banned:
+                    # 候选已经被禁用（多半是自己的禁用已生效，只是快照还没标 completed）：
+                    # 等会话确认，别换下一个候选重复提交
+                    st["ban"] = "禁用中…"
                 else:
                     if prev:
                         # 0.9 秒后动作还没完成：重发；连续 3 次仍无效就换下一个候选
@@ -1222,9 +1267,11 @@ class GameMonitor(threading.Thread):
                     cid = int(my_cell.get("championId") or 0)
                 if not cid and my_cell:
                     cid = int(my_cell.get("championPickIntent") or 0)
+                if cid in banned:
+                    cid = 0
                 if not cid:
                     for c in cfg["pickChampions"]:
-                        if c not in used:
+                        if c not in used and c not in banned:
                             cid = c
                             break
                 if not cid:
@@ -1637,26 +1684,28 @@ def _norm_game(game: dict, puuid: str | None, champ_map: dict, detail: bool = Fa
 
     pos = _role_of(p, items) if rift else ""
     # 重开局（/remake）：优先用官方的早期投降标志；LCU 摘要偶尔缺该字段，
-    # 用时长兜底（正常对局不会在 5 分钟内结束，重开一般 3 分钟左右）
+    # 用时长兜底（正常对局不会在 5 分钟内结束，重开一般 3 分钟左右）。
+    # 时长单位不统一：LCU 近期对局/详情的 gameDuration 是秒（如 580），
+    # SGP 经 _sgp_to_lcu 可能已换成毫秒（580000）；统一折算成秒再判断，输出也用秒。
+    try:
+        raw_dur = float(game.get("gameDuration") or 0)
+    except (TypeError, ValueError):
+        raw_dur = 0.0
+    dur_sec = raw_dur / 1000.0 if raw_dur >= 100000 else raw_dur
     remake = bool(game.get("gameEndedInEarlySurrender"))
     if not remake:
         for x in parts:
             if x.get("gameEndedInEarlySurrender"):
                 remake = True
                 break
-    if not remake:
-        try:
-            dur_ms = float(game.get("gameDuration") or 0)
-        except (TypeError, ValueError):
-            dur_ms = 0.0
-        if 0 < dur_ms < 300000:
-            remake = True
+    if not remake and 0 < dur_sec < 300:
+        remake = True
     out = {
         "gameId": game.get("gameId"),
         "mode": game.get("gameMode"),
         "mapId": game.get("mapId") or 0,
         "queueId": game.get("queueId"),
-        "duration": game.get("gameDuration") or 0,
+        "duration": int(round(dur_sec)),
         "created": game.get("gameCreation") or 0,
         "champion": _champ_name(champ_map, p.get("championId")),
         "championId": p.get("championId"),

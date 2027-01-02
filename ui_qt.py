@@ -317,7 +317,7 @@ class _BpGameCell(QtWidgets.QWidget):
 
     原来一格要 9 个控件 + 3 个布局，50 格重建一次要 0.5 秒，界面明显卡顿；
     合成一个自绘控件后重建只要几十毫秒，观感保持不变。
-    result: "win" / "lose" / "remake"（重开局用白色中性底色，不显示输赢颜色）。
+    result: "win" / "lose" / "remake"（重开局用低饱和中性灰底色，不显示输赢颜色）。
     """
     clicked = pyqtSignal()
 
@@ -746,6 +746,9 @@ THEMES = {
         "head": "#fafafa", "nav": "#f3f3f3", "nav_border": "#e5e5e5",
         "scroll": "#c8c8c8", "win": "#eaf7dd", "lose": "#fdeceb",
         "win_text": "#0f7b0f", "lose_text": "#c42b1c",
+        # 重开局：低饱和冷灰，和输赢色区分开又不刺眼（随主题适配）
+        "remake": "#e9ecf1", "remake_hover": "#dfe3ea", "remake_hi": "#cdd3dd",
+        "remake_text": "#2b2e34", "remake_sub": "#676c76",
         "cb_border": "#c0c0c0", "cb_bg": "#ffffff", "card_hover": "#f6f7f8",
         # 悬停立体感的亮/暗描边，以及通用的悬停叠加色
         "hi": "rgba(255,255,255,1)", "lo": "rgba(0,0,0,0.14)",
@@ -760,6 +763,9 @@ THEMES = {
         "head": "#2f3035", "nav": "#242528", "nav_border": "#34353a",
         "scroll": "#55565e", "win": "#2e4420", "lose": "#4a2622",
         "win_text": "#7fd35f", "lose_text": "#ff7b72",
+        # 重开局：低饱和冷灰，比卡片略亮但不刺眼（随主题适配）
+        "remake": "#353840", "remake_hover": "#40444e", "remake_hi": "#565b68",
+        "remake_text": "#e2e4e9", "remake_sub": "#9da2ad",
         "cb_border": "#6a6c76", "cb_bg": "#2e3036", "card_hover": "#33353a",
         "hi": "rgba(255,255,255,0.22)", "lo": "rgba(0,0,0,0.34)",
         "hover_veil": "rgba(255,255,255,0.085)",
@@ -5923,9 +5929,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "lose_hover": _hover_bg(_cl, self._theme),
             "hi": self._c("hi"), "lo": self._c("lo"),
             "text": self._c("text"), "sub": self._c("sub"),
-            # 重开局：白色中性底 + 深色字（深浅主题都用白底，和输赢色区分开）
-            "remake": "#ffffff", "remake_hover": "#eef0f3",
-            "remake_hi": "#c9ccd2", "remake_text": "#1f2023", "remake_sub": "#5a5d64",
+            # 重开局：低饱和中性灰 + 随主题变化的文字色（和输赢色区分开，不刺眼）
+            "remake": self._c("remake"),
+            "remake_hover": self._c("remake_hover"),
+            "remake_hi": self._c("remake_hi"),
+            "remake_text": self._c("remake_text"),
+            "remake_sub": self._c("remake_sub"),
         }
         compact = self._bp_compact_players()
         cell_h = self._bp_cell_h()
@@ -6343,10 +6352,10 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             win = bool(g.get("win"))
             remake = bool(g.get("remake"))
             if remake:
-                # 重开局：白色中性卡片，不显示输赢颜色
-                base, hov, edge = "#ffffff", "#eef0f3", "#c9ccd2"
-                fg, sub_c = "#1f2023", "#5a5d64"
-                bhi = blo = "#c9ccd2"
+                # 重开局：低饱和中性灰卡片，不显示输赢颜色（随主题适配）
+                base, hov, edge = self._c("remake"), self._c("remake_hover"), self._c("remake_hi")
+                fg, sub_c = self._c("remake_text"), self._c("remake_sub")
+                bhi = blo = self._c("remake_hi")
             else:
                 base = self._c("win") if win else self._c("lose")
                 hov = _hover_bg(base, self._theme)
@@ -6707,7 +6716,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if game.get("remake"):
             self.detail_meta.setText("重开 · %s · %s" % (mode, dur_txt))
             self.detail_meta.setStyleSheet("font-size:13px;font-weight:700;color:%s;" %
-                                           c["title"])
+                                           c["remake_text"])
         else:
             self.detail_meta.setText("%s · %s · %s" %
                                      ("胜利" if win else "失败", mode, dur_txt))
