@@ -4822,7 +4822,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                 except Exception:
                     pass
             if self._hist_games and self.subs.currentIndex() == 1:
-                self.render_matches()
+                self.render_matches(keep_scroll=True)
             # 图标下载完成后就地换上新图，不整块重建（避免选人时闪一下）
             self._bp_live_sig = None
             for item in list(getattr(self, "_bp_icon_labels", []) or []):
@@ -6307,18 +6307,27 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             if reset:
                 self._hist_games = list(games)
                 self._set_more_state(len(games) >= count, bool(self._hist_games))
-            else:
-                have = {g.get("gameId") for g in self._hist_games}
-                fresh = [g for g in games if g.get("gameId") not in have]
-                if not fresh:
-                    # 没有新对局（或客户端只给最近 20 场）→ 明确提示，不再重复追加
-                    self._set_more_state(False, bool(self._hist_games))
-                    self.toast.show_msg("没有更多战绩了")
-                    return
-                self._hist_games = self._hist_games + fresh
-                self._set_more_state(len(fresh) >= count, bool(self._hist_games))
+                self._hist_offset = len(self._hist_games)
+                self.render_matches()
+                return
+            have = {g.get("gameId") for g in self._hist_games}
+            fresh = [g for g in games if g.get("gameId") not in have]
+            if not fresh:
+                # 没有新对局（或客户端只给最近 20 场）→ 明确提示，不再重复追加
+                self._set_more_state(False, bool(self._hist_games))
+                self.toast.show_msg("没有更多战绩了")
+                return
+            self._hist_games = self._hist_games + fresh
+            self._set_more_state(len(fresh) >= count, bool(self._hist_games))
             self._hist_offset = len(self._hist_games)
-            self.render_matches()
+            # 增量追加：只把符合当前筛选的新对局加到列表末尾，
+            # 不重建整个列表、不把滚动条拉回顶部，用户停在原地继续往下看
+            queue = self.f_queue.currentData()
+            added = [g for g in fresh
+                     if not queue or queue == "all" or str(g.get("queueId")) == queue]
+            for g in added:
+                self._add_match_row(g)
+            self._update_hist_summary()
 
         if getattr(self, "_search_mode", False):
             # 正在看别人的战绩：加载更多要接着查这个人，不能混进自己的战绩
@@ -6335,91 +6344,116 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
     def on_hist_filter(self):
         self.render_matches()
 
-    def render_matches(self):
+    def _filtered_hist_games(self):
         games = self._hist_games
         queue = self.f_queue.currentData()
         if queue and queue != "all":
             games = [g for g in games if str(g.get("queueId")) == queue]
+        return games
 
+    def _update_hist_summary(self, games=None):
+        if games is None:
+            games = self._filtered_hist_games()
         wins = sum(1 for g in games if g.get("win"))
         rate = round(wins / len(games) * 100) if games else 0
-        self.hist_sum.setText("%d 场 · %d 胜 %d 负 · 胜率 %d%%" % (len(games), wins, len(games) - wins, rate))
+        self.hist_sum.setText("%d 场 · %d 胜 %d 负 · 胜率 %d%%" %
+                              (len(games), wins, len(games) - wins, rate))
+
+    def render_matches(self, keep_scroll=False):
+        games = self._filtered_hist_games()
+        self._update_hist_summary(games)
+        sb = self.match_list.verticalScrollBar()
+        pos = sb.value() if keep_scroll else 0
         self.match_list.clear()
         for g in games:
-            # 横向卡片（参考 Seraphine）：圆形英雄头像+等级角标 | 模式+英雄 | KDA/时长 | 日期
-            row = QtWidgets.QFrame()
-            row.setObjectName("matchrow")
-            win = bool(g.get("win"))
-            remake = bool(g.get("remake"))
-            if remake:
-                # 重开局：低饱和中性灰卡片，不显示输赢颜色（随主题适配）
-                base, hov, edge = self._c("remake"), self._c("remake_hover"), self._c("remake_hi")
-                fg, sub_c = self._c("remake_text"), self._c("remake_sub")
-                bhi = blo = self._c("remake_hi")
-            else:
-                base = self._c("win") if win else self._c("lose")
-                hov = _hover_bg(base, self._theme)
-                qc = QtGui.QColor(base)
-                edge = (qc.lighter(118) if self._theme == "dark" else qc.darker(110)).name()
-                fg, sub_c = self._c("text"), self._c("sub")
-                bhi, blo = self._c("hi"), self._c("lo")
-            row.setStyleSheet(
-                "QFrame#matchrow{background:%s;border:1px solid %s;"
-                "border-radius:10px;}"
-                "QFrame#matchrow:hover{background:%s;border-top-color:%s;"
-                "border-left-color:%s;border-bottom-color:%s;border-right-color:%s;}"
-                % (base, edge, hov, bhi, bhi, blo, blo))
-            rl = QtWidgets.QHBoxLayout(row)
-            rl.setContentsMargins(8, 5, 10, 5)
-            rl.setSpacing(9)
-            # 英雄头像：圆形 + 右下角等级角标
-            cpix = self.icons.pixmap(g.get("championIcon") or "", 40)
-            ch = ChampAvatar(cpix, g.get("level") or 0, 40)
-            rl.addWidget(ch, 0, Qt.AlignVCenter)
-            # 模式 + 英雄名
-            info = QtWidgets.QVBoxLayout()
-            info.setSpacing(1)
-            mlabel = g.get("modeLabel") or MODES.get(g.get("mode"), g.get("mode") or "")
-            if remake:
-                mlabel = "重开 · " + mlabel if mlabel else "重开"
-            mm = QtWidgets.QLabel(mlabel)
-            mm.setStyleSheet("font-size:12px;font-weight:600;background:transparent;"
-                             "color:%s;" % fg)
-            cn = QtWidgets.QLabel(g.get("champion") or "")
-            cn.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
-            info.addWidget(mm)
-            info.addWidget(cn)
-            rl.addLayout(info, 1)
-            # KDA + 时长
-            kv = QtWidgets.QVBoxLayout()
-            kv.setSpacing(1)
-            kda = QtWidgets.QLabel("%s/%s/%s" %
-                                   (g.get("kills"), g.get("deaths"), g.get("assists")))
-            kda.setStyleSheet("font-size:12px;font-weight:700;background:transparent;"
-                              "color:%s;" % fg)
-            kda.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            cs = QtWidgets.QLabel(_dur_text(g.get("duration")))
-            cs.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
-            cs.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            kv.addWidget(kda)
-            kv.addWidget(cs)
-            rl.addLayout(kv)
-            # 日期时间
-            created = g.get("created") or 0
-            try:
-                dt = datetime.datetime.fromtimestamp(created / 1000) \
-                    if created > 1e12 else None
-                dtxt = dt.strftime("%m/%d\n%H:%M") if dt else ""
-            except Exception:
-                dtxt = ""
-            dl = QtWidgets.QLabel(dtxt)
-            dl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            dl.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
-            rl.addWidget(dl)
-            it = QtWidgets.QListWidgetItem(self.match_list)
-            it.setSizeHint(QtCore.QSize(row.sizeHint().width(), 56))
-            it.setData(Qt.UserRole, str(g.get("gameId")))
-            self.match_list.setItemWidget(it, row)
+            self._add_match_row(g)
+        if keep_scroll:
+            sb.setValue(pos)
+            QtCore.QTimer.singleShot(0, lambda p=pos: self._restore_match_scroll(p))
+
+    def _restore_match_scroll(self, pos):
+        try:
+            sb = self.match_list.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(min(int(pos), sb.maximum()))
+        except RuntimeError:
+            pass
+
+    def _add_match_row(self, g):
+        # 横向卡片（参考 Seraphine）：圆形英雄头像+等级角标 | 模式+英雄 | KDA/时长 | 日期
+        row = QtWidgets.QFrame()
+        row.setObjectName("matchrow")
+        win = bool(g.get("win"))
+        remake = bool(g.get("remake"))
+        if remake:
+            # 重开局：低饱和中性灰卡片，不显示输赢颜色（随主题适配）
+            base, hov, edge = self._c("remake"), self._c("remake_hover"), self._c("remake_hi")
+            fg, sub_c = self._c("remake_text"), self._c("remake_sub")
+            bhi = blo = self._c("remake_hi")
+        else:
+            base = self._c("win") if win else self._c("lose")
+            hov = _hover_bg(base, self._theme)
+            qc = QtGui.QColor(base)
+            edge = (qc.lighter(118) if self._theme == "dark" else qc.darker(110)).name()
+            fg, sub_c = self._c("text"), self._c("sub")
+            bhi, blo = self._c("hi"), self._c("lo")
+        row.setStyleSheet(
+            "QFrame#matchrow{background:%s;border:1px solid %s;"
+            "border-radius:10px;}"
+            "QFrame#matchrow:hover{background:%s;border-top-color:%s;"
+            "border-left-color:%s;border-bottom-color:%s;border-right-color:%s;}"
+            % (base, edge, hov, bhi, bhi, blo, blo))
+        rl = QtWidgets.QHBoxLayout(row)
+        rl.setContentsMargins(8, 5, 10, 5)
+        rl.setSpacing(9)
+        # 英雄头像：圆形 + 右下角等级角标
+        cpix = self.icons.pixmap(g.get("championIcon") or "", 40)
+        ch = ChampAvatar(cpix, g.get("level") or 0, 40)
+        rl.addWidget(ch, 0, Qt.AlignVCenter)
+        # 模式 + 英雄名
+        info = QtWidgets.QVBoxLayout()
+        info.setSpacing(1)
+        mlabel = g.get("modeLabel") or MODES.get(g.get("mode"), g.get("mode") or "")
+        if remake:
+            mlabel = "重开 · " + mlabel if mlabel else "重开"
+        mm = QtWidgets.QLabel(mlabel)
+        mm.setStyleSheet("font-size:12px;font-weight:600;background:transparent;"
+                         "color:%s;" % fg)
+        cn = QtWidgets.QLabel(g.get("champion") or "")
+        cn.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
+        info.addWidget(mm)
+        info.addWidget(cn)
+        rl.addLayout(info, 1)
+        # KDA + 时长
+        kv = QtWidgets.QVBoxLayout()
+        kv.setSpacing(1)
+        kda = QtWidgets.QLabel("%s/%s/%s" %
+                               (g.get("kills"), g.get("deaths"), g.get("assists")))
+        kda.setStyleSheet("font-size:12px;font-weight:700;background:transparent;"
+                          "color:%s;" % fg)
+        kda.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        cs = QtWidgets.QLabel(_dur_text(g.get("duration")))
+        cs.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
+        cs.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        kv.addWidget(kda)
+        kv.addWidget(cs)
+        rl.addLayout(kv)
+        # 日期时间
+        created = g.get("created") or 0
+        try:
+            dt = datetime.datetime.fromtimestamp(created / 1000) \
+                if created > 1e12 else None
+            dtxt = dt.strftime("%m/%d\n%H:%M") if dt else ""
+        except Exception:
+            dtxt = ""
+        dl = QtWidgets.QLabel(dtxt)
+        dl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        dl.setStyleSheet("font-size:10px;color:%s;background:transparent;" % sub_c)
+        rl.addWidget(dl)
+        it = QtWidgets.QListWidgetItem(self.match_list)
+        it.setSizeHint(QtCore.QSize(row.sizeHint().width(), 56))
+        it.setData(Qt.UserRole, str(g.get("gameId")))
+        self.match_list.setItemWidget(it, row)
 
     # ---------------- 详情区
 
@@ -6747,7 +6781,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             self.detail_area.addWidget(self._team_block(tname, members, c, mine, mypuuid))
         self.detail_area.addStretch(1)
 
-    def on_search_player(self, puuid: str = ""):
+    def on_search_player(self, puuid: str = "", count: int = 20):
         """搜索任意玩家ID（或按 puuid 直接查）的战绩，成功返回 True。"""
         q = self.player_search.text().strip()
         pu = puuid if isinstance(puuid, str) else ""
@@ -6756,8 +6790,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if not q and not pu:
             self._set_status("请输入玩家ID（如 游戏名#标签）")
             return False
+        try:
+            count = max(1, min(int(count or 20), 50))
+        except (TypeError, ValueError):
+            count = 20
         self._set_status("正在搜索 %s ..." % (q or pu[:10]))
-        url = "/api/lcu/search?q=" + urllib.parse.quote(q) + "&count=20"
+        url = "/api/lcu/search?q=" + urllib.parse.quote(q) + "&count=%d" % count
         if pu:
             url += "&puuid=" + urllib.parse.quote(pu)
         d = api(url)
@@ -6770,7 +6808,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "name": pl.get("name"), "tag": pl.get("tag"), "level": pl.get("level")})
         self._hist_games = d.get("games") or []
         self._hist_offset = len(self._hist_games)
-        self._set_more_state(len(self._hist_games) >= 20, bool(self._hist_games))
+        self._set_more_state(len(self._hist_games) >= count, bool(self._hist_games))
         self._search_mode = True
         self._detail_puuid = pl.get("puuid") or ""
         self._open_q = q
@@ -6804,7 +6842,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                 self.switch_page("hist")
         finally:
             self._opening_profile = False
-        if not self.on_search_player(puuid=puuid):
+        if not self.on_search_player(puuid=puuid, count=(40 if game_id else 20)):
             return
         item = None
         if game_id:
@@ -6813,14 +6851,18 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                 if str(it.data(Qt.UserRole)) == str(game_id):
                     item = it
                     break
-        if item is None and self.match_list.count():
-            item = self.match_list.item(0)
         if item is not None:
             self.match_list.setCurrentRow(self.match_list.row(item))
+            self.match_list.scrollToItem(item, QtWidgets.QAbstractItemView.PositionAtCenter)
             self.on_match_clicked(item)
         elif game_id:
-            # 这局不在最近列表里（比如点的是别人更早的对局），直接按 gameId 拉详情
+            # 点的那局不在已加载列表里：直接按 gameId 拉详情，别退回到第一场
+            self.match_list.setCurrentRow(-1)
             self.on_match_clicked_id(str(game_id))
+        elif self.match_list.count():
+            item = self.match_list.item(0)
+            self.match_list.setCurrentRow(0)
+            self.on_match_clicked(item)
 
     def on_search_clear(self):
         """清除搜索，恢复自己的战绩。"""
