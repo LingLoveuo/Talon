@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -126,19 +127,31 @@ def _rank_score(tier, division):
 AUTO_ACTIONS_DEFAULTS = {
     "acceptEnabled": False,     # 自动接受对局（匹配确认）
     "acceptDelay": 1.0,         # 出现匹配确认后延迟多少秒再接受
-    "pickEnabled": False,       # 自动预选英雄
+    "pickEnabled": False,       # 自动预选英雄（仅召唤师峡谷）
     "pickDelay": 1.0,           # 进入选人后延迟多少秒再预选
     "pickChampions": [],        # 预选英雄列表（按顺序取第一个可用的）
-    "lockEnabled": False,       # 选人倒计时快结束时自动锁定
+    "lockEnabled": False,       # 选人倒计时快结束时自动锁定（仅召唤师峡谷）
     "lockBefore": 2.0,          # 回合剩余多少秒时锁定
-    "banEnabled": False,        # 自动禁用（ban）英雄
+    "banEnabled": False,        # 自动禁用（ban）英雄（仅召唤师峡谷）
     "banDelay": 1.0,            # 轮到自己 ban 后延迟多少秒再 ban
     "banChampions": [],         # 禁用英雄列表（按顺序取第一个可用的）
+    "honorEnabled": False,      # 自动点赞队友（结算阶段）
+    "honorPositions": ["top", "jungle", "middle", "bottom", "utility"],  # 点赞哪些位置
+    "playAgainEnabled": False,  # 对局结束自动回房间（再来一局）
+    "playAgainDelay": 3.0,      # 点赞结束后延迟多少秒回房间
+    "streamerBypass": False,    # 实验性：尝试补全主播模式隐藏玩家身份（默认关）
 }
+# 点赞可选位置（与 LCU assignedPosition 一致）
+HONOR_POSITIONS = ("top", "jungle", "middle", "bottom", "utility")
+POS_CN = {"top": "上单", "jungle": "打野", "middle": "中单",
+          "bottom": "下路", "utility": "辅助"}
+# 结算/对局结束阶段
+POST_GAME_PHASES = ("PreEndOfGame", "WaitingForStats", "EndOfGame")
 # 运行时状态：当前阶段 / 各功能状态 / 最近操作记录 / 选人阶段临时记录
 _AUTO = {
     "phase": "", "active": False,
-    "state": {"accept": "", "pick": "", "lock": "", "ban": ""},
+    "state": {"accept": "", "pick": "", "lock": "", "ban": "",
+              "honor": "", "playAgain": "", "streamer": ""},
     "log": [],
     "rc_since": None,       # 首次看到匹配确认的时间
     "cs_gid": None,         # 当前选人会话的 gameId
@@ -155,6 +168,26 @@ _AUTO = {
     "ban_cand": None,       # 正在尝试禁用的候选英雄
     "ban_sent_at": 0.0,
     "ban_tries": 0,         # 同一候选已发送次数
+    # 选人阶段记录：summonerId -> 分路（结算点赞按位置筛选要用）
+    "cs_positions": {},
+    "my_sid": 0,
+    # 对局结束（点赞 / 自动回房间）运行时状态
+    "post_phase": "",
+    "post_gid": None,
+    "post_since": None,
+    "post_ballot_seen": False,
+    "honored_ids": [],
+    "honor_last_at": 0.0,
+    "honor_done_at": None,
+    "honor_done_logged": False,
+    "play_again_at": None,
+    "play_again_sent": False,
+    "play_again_tries": 0,
+    # 主播模式实验性补全：championName -> 玩家信息；streamer_on 为开关状态
+    "streamer_on": False,
+    "streamer_gid": None,
+    "streamer_found": {},
+    "streamer_probe_at": 0.0,
 }
 
 
@@ -185,7 +218,8 @@ def _norm_auto_actions(v) -> dict:
     out["pickChampions"] = []
     out["banChampions"] = []
     if isinstance(v, dict):
-        for k in ("acceptEnabled", "pickEnabled", "lockEnabled", "banEnabled"):
+        for k in ("acceptEnabled", "pickEnabled", "lockEnabled", "banEnabled",
+                  "honorEnabled", "playAgainEnabled", "streamerBypass"):
             out[k] = bool(v.get(k))
         out["acceptDelay"] = _norm_delay(v.get("acceptDelay"), 1.0, 0.0, 8.0)
         out["pickDelay"] = _norm_delay(v.get("pickDelay"), 1.0, 0.0, 10.0)
@@ -193,6 +227,11 @@ def _norm_auto_actions(v) -> dict:
         out["banDelay"] = _norm_delay(v.get("banDelay"), 1.0, 0.0, 10.0)
         out["pickChampions"] = _norm_champ_ids(v.get("pickChampions"))
         out["banChampions"] = _norm_champ_ids(v.get("banChampions"))
+        out["playAgainDelay"] = _norm_delay(v.get("playAgainDelay"), 3.0, 0.0, 30.0)
+        hp = v.get("honorPositions")
+        if isinstance(hp, list):
+            wanted = {str(x).strip().lower() for x in hp}
+            out["honorPositions"] = [p for p in HONOR_POSITIONS if p in wanted]
     return out
 
 
@@ -215,6 +254,55 @@ def _auto_log(now: float, kind: str, text: str, ok: bool = True, code: int = 0) 
     del _AUTO["log"][40:]
 
 
+# 队列 -> (地图, 模式) 缓存：用来判断当前选人是不是召唤师峡谷（CLASSIC / 地图 11）
+_QUEUE_INFO = {"at": 0.0, "map": {}}
+_RIFT_FALLBACK_QUEUES = {400, 420, 430, 440, 490, 3100, 3110, 3120, 3130}
+
+
+def _queue_info(client, qid):
+    now = time.time()
+    if not _QUEUE_INFO["map"] or now - _QUEUE_INFO["at"] > 3600:
+        rows = client.get("/lol-game-queues/v1/queues") or []
+        m = {}
+        if isinstance(rows, list):
+            for q in rows:
+                if not isinstance(q, dict):
+                    continue
+                try:
+                    qn = int(q.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                m[qn] = {"mapId": q.get("mapId"), "gameMode": q.get("gameMode"),
+                         "name": q.get("name")}
+        if m:
+            _QUEUE_INFO.update(at=now, map=m)
+    try:
+        return _QUEUE_INFO["map"].get(int(qid)) if qid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_rift_select(client, cs, gd0=None) -> bool:
+    """自动预选 / 禁用 / 锁定只适配召唤师峡谷（CLASSIC + 地图 11），
+    极地大乱斗、海克斯大乱斗、斗魂竞技场等一律不生效。"""
+    qid = (cs or {}).get("queueId")
+    try:
+        qid = int(qid) if qid is not None else None
+    except (TypeError, ValueError):
+        qid = None
+    if qid is not None:
+        info = _queue_info(client, qid)
+        if info:
+            return info.get("mapId") == 11 and str(info.get("gameMode") or "").upper() == "CLASSIC"
+        gq = ((gd0 or {}).get("queue") or {}) if isinstance(gd0, dict) else {}
+        if gq.get("mapId") is not None or gq.get("gameMode"):
+            return (gq.get("mapId") == 11
+                    and str(gq.get("gameMode") or "").upper() == "CLASSIC")
+        return qid in _RIFT_FALLBACK_QUEUES
+    gq = ((gd0 or {}).get("queue") or {}) if isinstance(gd0, dict) else {}
+    return gq.get("mapId") == 11 and str(gq.get("gameMode") or "").upper() == "CLASSIC"
+
+
 def _placeholder_row() -> dict:
     """还没拉到资料时先占位（界面显示「加载中…」），后台拉完下一轮自动替换。"""
     return {
@@ -227,6 +315,7 @@ def _placeholder_row() -> dict:
         "championId": 0, "champion": "", "position": "", "tier": "", "division": "",
         "lp": 0, "kda": "", "ratio": "", "wins": 0, "total": 0, "games": [],
         "spell1Id": 0, "spell2Id": 0, "spells": [],
+        "streamerHidden": False, "isBot": False,
         "loading": True,
     }
 
@@ -556,7 +645,9 @@ class GameMonitor(threading.Thread):
             _AUTO["cs_gid"] = None
             _AUTO["rc_since"] = None
             _AUTO["active"] = False
-            _AUTO["state"] = {k: "客户端未连接" for k in ("accept", "pick", "lock", "ban")}
+            _AUTO["state"] = {k: "客户端未连接"
+                              for k in ("accept", "pick", "lock", "ban",
+                                        "honor", "playAgain", "streamer")}
             return
 
         sess = client.get("/lol-gameflow/v1/session") or {}
@@ -654,12 +745,43 @@ class GameMonitor(threading.Thread):
         # 对局结束后 _note_phase 会清缓存并重新拉取。
         in_game_now = flow_phase in ("InProgress", "GameStart", "Reconnect")
 
+        # 主播模式实验性补全：仅对局进行中尝试从游戏内本地接口补全隐藏玩家身份
+        try:
+            self._probe_streamer(client, flow_phase, champ_map, now, gid)
+        except Exception:
+            pass
+
         def build_rows(members):
             rows = []
             for m in members or []:
                 sid = m.get("summonerId")
                 puuid = m.get("puuid")
+                # 主播模式隐藏玩家：选人/对局会话里 nameVisibilityType=HIDDEN，
+                # gameName / puuid / summonerId 全为空；人机不算。
+                is_bot = (m.get("isHumanoid") is False or bool(m.get("isBot"))
+                          or bool(m.get("botDifficulty")))
+                hidden_src = (str(m.get("nameVisibilityType") or "").upper() == "HIDDEN"
+                              or (not puuid and not sid))
+                # 实验性补全开启且已从游戏内本地接口拿到真实身份时，按英雄名回填
+                if (not puuid and not sid and not is_bot
+                        and _AUTO.get("streamer_on")):
+                    cid0 = int(m.get("championId") or 0)
+                    cinfo = champ_map.get(str(cid0)) or {}
+                    sf = _AUTO.get("streamer_found") or {}
+                    for key in (str(m.get("champion") or ""), cinfo.get("name") or "",
+                                cinfo.get("alias") or ""):
+                        if key and key in sf:
+                            info = sf[key] or {}
+                            puuid = info.get("puuid") or puuid
+                            sid = info.get("summonerId") or sid
+                            if puuid:
+                                break
                 ck = str(sid) if sid else (puuid or "")
+                m_fetch = m
+                if puuid != m.get("puuid") or sid != m.get("summonerId"):
+                    m_fetch = dict(m)
+                    m_fetch["puuid"] = puuid
+                    m_fetch["summonerId"] = sid
                 old = self._last_rows.get(ck) if ck else None
                 hit = _PLAYER_CACHE.get(ck) if ck else None
                 if hit and now - hit[0] < _PLAYER_TTL:
@@ -675,10 +797,13 @@ class GameMonitor(threading.Thread):
                         if not rh or now - rh[0] >= _RANK_TTL:
                             if now - self._rank_failed.get(ck, 0) > 3:
                                 self._rank_inflight.add(ck)
-                                self._rank_pool.submit(self._fetch_rank, client, m, ck)
+                                self._rank_pool.submit(self._fetch_rank, client, m_fetch, ck)
                     if need_fetch and ck and ck not in self._inflight and now - self._failed.get(ck, 0) > 5:
                         self._inflight.add(ck)
-                        self._pool.submit(self._fetch, client, m, ck)
+                        self._pool.submit(self._fetch, client, m_fetch, ck)
+                row["isBot"] = bool(is_bot)
+                row["streamerHidden"] = bool(hidden_src and not is_bot
+                                             and not row.get("puuid") and not puuid)
                 # 段位/名字缓存已就绪（轻量预取先到）→ 立刻覆盖，名字和段位不用等战绩
                 if ck:
                     rh = _RANK_CACHE.get(ck)
@@ -759,9 +884,9 @@ class GameMonitor(threading.Thread):
             self._autokick(client, phase, source, left, my_puuid, now)
         except Exception:
             pass
-        # 自动操作：接受对局 / 预选英雄 / 自动 ban / 倒计时锁定（各自独立开关，默认关）
+        # 自动操作：接受对局 / 预选英雄 / 自动 ban / 倒计时锁定 / 点赞 / 自动回房间
         try:
-            self._auto_actions(client, flow_phase, cs, champ_map, now)
+            self._auto_actions(client, flow_phase, cs, champ_map, now, gd0)
         except Exception as e:
             try:
                 _auto_log(now, "error", "自动操作异常：%s" % e, False, 0)
@@ -881,7 +1006,83 @@ class GameMonitor(threading.Thread):
             })
             del _AUTOKICK["log"][30:]
 
-    def _auto_actions(self, client, flow_phase, cs, champ_map, now):
+    def _probe_streamer(self, client, flow_phase, champ_map, now, gid=None):
+        """主播模式实验性补全：仅在对局进行中尝试读取游戏本地 Live Client Data 接口。
+
+        说明：Riot 25.20 起开启主播模式的玩家身份由服务端隐藏（LCU 会话里 puuid /
+        summonerId / gameName 全为空），本地接口通常也拿不到；这里只做尽力尝试，
+        不拦截流量、不读游戏内存、不修改客户端。失败时保持「主播模式已隐藏」占位。
+        """
+        try:
+            cfg = _norm_auto_actions((paths.load_config() or {}).get("autoActions"))
+        except Exception:
+            cfg = _norm_auto_actions(None)
+        on = bool(cfg.get("streamerBypass"))
+        _AUTO["streamer_on"] = on
+        st = _AUTO["state"]
+        if not on:
+            st["streamer"] = "已关闭"
+            return
+        st["streamer"] = "开启（实验性）"
+        if flow_phase not in ("InProgress", "GameStart", "Reconnect"):
+            return
+        if gid and _AUTO.get("streamer_gid") != gid:
+            _AUTO["streamer_gid"] = gid
+            _AUTO["streamer_found"] = {}
+        if now - (_AUTO.get("streamer_probe_at") or 0) < 2.0:
+            return
+        _AUTO["streamer_probe_at"] = now
+        found = _AUTO.setdefault("streamer_found", {})
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(
+                "https://127.0.0.1:2999/liveclientdata/playerlist",
+                headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, context=ctx, timeout=1.5) as r:
+                rows = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            return
+        if not isinstance(rows, list):
+            return
+        for p in rows:
+            if not isinstance(p, dict):
+                continue
+            cname = str(p.get("championName") or "").strip()
+            rid = str(p.get("riotId") or p.get("summonerName") or "").strip()
+            puuid = str(p.get("puuid") or "").strip()
+            if not cname or cname in found:
+                continue
+            # 被隐藏时 riotId / summonerName 是英雄名或占位，不是「名字#标签」
+            valid_rid = ("#" in rid and not rid.startswith("隐藏")
+                         and rid != cname)
+            info = None
+            if valid_rid:
+                try:
+                    enc = urllib.parse.quote(rid)
+                    data, _ = client.raw(f"/lol-summoner/v1/summoners?name={enc}", timeout=4)
+                    got = json.loads(data.decode("utf-8", "replace"))
+                    if isinstance(got, dict) and got.get("puuid"):
+                        info = {
+                            "puuid": got.get("puuid"),
+                            "summonerId": got.get("summonerId") or 0,
+                            "name": got.get("gameName") or got.get("displayName")
+                            or rid.split("#")[0],
+                            "tag": got.get("tagLine") or "",
+                        }
+                except Exception:
+                    info = None
+            if not info and puuid:
+                gname, _, gtag = rid.partition("#")
+                info = {"puuid": puuid, "summonerId": p.get("summonerId") or 0,
+                        "name": gname, "tag": gtag}
+            if info and info.get("puuid"):
+                found[cname] = info
+                _auto_log(now, "streamer",
+                          f"已补全隐藏玩家：{info.get('name') or '未知'}（{cname}）", True, 0)
+
+    def _auto_actions(self, client, flow_phase, cs, champ_map, now, gd0=None):
         """自动操作：接受对局 / 预选英雄 / 自动禁用 / 倒计时自动锁定。
 
         每项功能独立开关、默认关闭；只操作当前账号自己的匹配确认 / 选人动作，
@@ -895,7 +1096,18 @@ class GameMonitor(threading.Thread):
         tried = _AUTO["tried"]
         _AUTO["phase"] = flow_phase or ""
         _AUTO["active"] = bool(cfg["acceptEnabled"] or cfg["pickEnabled"]
-                               or cfg["lockEnabled"] or cfg["banEnabled"])
+                               or cfg["lockEnabled"] or cfg["banEnabled"]
+                               or cfg["honorEnabled"] or cfg["playAgainEnabled"]
+                               or cfg["streamerBypass"])
+
+        # ---------- 对局结束：自动点赞 / 自动回房间（任意阶段都要先处理）
+        try:
+            self._auto_postgame(client, flow_phase, cs, champ_map, now, cfg, gd0)
+        except Exception as e:
+            try:
+                _auto_log(now, "error", "点赞/回房间异常：%s" % e, False, 0)
+            except Exception:
+                pass
 
         # ---------- 自动接受对局（ReadyCheck）
         if flow_phase == "ReadyCheck":
@@ -940,10 +1152,9 @@ class GameMonitor(threading.Thread):
             _AUTO["ban_cand"] = None
             _AUTO["ban_sent_at"] = 0.0
             _AUTO["ban_tries"] = 0
-            keep = tried.get("accept")
+            keep = {k: tried[k] for k in ("accept", "opt_out", "honor") if k in tried}
             tried.clear()
-            if keep:
-                tried["accept"] = keep
+            tried.update(keep)
             st["pick"] = "等待进入选人" if cfg["pickEnabled"] else "已关闭"
             st["ban"] = "等待进入选人" if cfg["banEnabled"] else "已关闭"
             st["lock"] = "等待进入选人" if cfg["lockEnabled"] else "已关闭"
@@ -965,10 +1176,32 @@ class GameMonitor(threading.Thread):
             _AUTO["ban_cand"] = None
             _AUTO["ban_sent_at"] = 0.0
             _AUTO["ban_tries"] = 0
+            _AUTO["cs_positions"] = {}
+            _AUTO["my_sid"] = 0
             keep = tried.get("accept")
             tried.clear()
             if keep:
                 tried["accept"] = keep
+
+        my_team = cs.get("myTeam") or []
+        their_team = cs.get("theirTeam") or []
+        my_cell = next((m for m in my_team if m.get("cellId") == local), None)
+        # 记录队友分路：结算点赞时按位置筛选要用
+        for m in my_team:
+            sid = m.get("summonerId")
+            pos = (m.get("assignedPosition") or "").lower()
+            if sid and pos in HONOR_POSITIONS:
+                _AUTO["cs_positions"][str(sid)] = pos
+            if m.get("cellId") == local and sid:
+                _AUTO["my_sid"] = sid
+
+        # 自动预选 / 自动禁用 / 倒计时锁定仅适配召唤师峡谷（CLASSIC + 地图 11），
+        # 极地大乱斗、海克斯大乱斗、斗魂竞技场等模式一律不生效
+        if not _is_rift_select(client, cs, gd0):
+            st["pick"] = "仅支持召唤师峡谷（当前模式不生效）"
+            st["ban"] = "仅支持召唤师峡谷（当前模式不生效）"
+            st["lock"] = "仅支持召唤师峡谷（当前模式不生效）"
+            return
 
         actions = []
         for group in cs.get("actions") or []:
@@ -976,8 +1209,6 @@ class GameMonitor(threading.Thread):
             for a in acts:
                 if isinstance(a, dict):
                     actions.append(a)
-        my_team = cs.get("myTeam") or []
-        their_team = cs.get("theirTeam") or []
         my_cell = next((m for m in my_team if m.get("cellId") == local), None)
 
         # 已被禁用 / 已选 / 正在选的英雄（避免预选和禁用撞到）
@@ -1306,6 +1537,202 @@ class GameMonitor(threading.Thread):
                                 _auto_log(now, "lock",
                                           f"锁定 {name} 失败（{code2 or code or '无响应'}）",
                                           False, code2 or code)
+
+
+    def _reset_postgame(self):
+        _AUTO.update(post_phase="", post_gid=None, post_since=None,
+                     post_ballot_seen=False,
+                     honored_ids=[], honor_last_at=0.0, honor_done_at=None,
+                     honor_done_logged=False, play_again_at=None,
+                     play_again_sent=False, play_again_tries=0)
+        for k in ("honor", "opt_out", "play_again"):
+            _AUTO["tried"].pop(k, None)
+
+    def _auto_postgame(self, client, flow_phase, cs, champ_map, now, cfg, gd0):
+        """对局结束：自动点赞队友（可按位置筛选）→ 延迟 → 自动回房间（再来一局）。"""
+        st = _AUTO["state"]
+        honor_on = bool(cfg.get("honorEnabled"))
+        pa_on = bool(cfg.get("playAgainEnabled"))
+        if flow_phase not in POST_GAME_PHASES:
+            if _AUTO.get("post_phase"):
+                self._reset_postgame()
+            st["honor"] = "等待对局结束" if honor_on else "已关闭"
+            st["playAgain"] = "等待对局结束" if pa_on else "已关闭"
+            return
+        gid = None
+        if isinstance(gd0, dict):
+            gid = gd0.get("gameId") or gd0.get("id")
+        if not gid:
+            try:
+                sess = client.get("/lol-gameflow/v1/session") or {}
+                gid = (sess.get("gameData") or {}).get("gameId")
+            except Exception:
+                gid = None
+        if _AUTO.get("post_gid") != gid or not _AUTO.get("post_phase"):
+            self._reset_postgame()
+            _AUTO.update(post_gid=gid, post_phase=flow_phase, post_since=now)
+        _AUTO["post_phase"] = flow_phase
+        if _AUTO.get("post_since") is None:
+            _AUTO["post_since"] = now
+        tried = _AUTO["tried"]
+
+        if not honor_on and not pa_on:
+            st["honor"] = "已关闭"
+            st["playAgain"] = "已关闭"
+            return
+
+        # 点赞 ballot：国服即使不在结算阶段也会返回空结构（eligibleAllies=[]、gameId=0），
+        # 只有真的存在可点赞对象时才当成有效 ballot
+        ballot = None
+        try:
+            b = client.get("/lol-honor-v2/v1/ballot")
+            if isinstance(b, dict) and (b.get("eligibleAllies") or b.get("eligibleOpponents")
+                                        or b.get("eligiblePlayers")):
+                ballot = b
+                _AUTO["post_ballot_seen"] = True
+        except Exception:
+            ballot = None
+
+        # ---------- 自动点赞队友
+        honor_done = False
+        if not honor_on:
+            st["honor"] = "已关闭"
+            if _AUTO.get("honor_done_at") is None:
+                if ballot is None and (_AUTO.get("post_ballot_seen")
+                                       or now - (_AUTO.get("post_since") or now) >= 1.5):
+                    # 没开自动点赞：等用户自己点完赞（ballot 消失）后再开始回房倒计时
+                    _AUTO["honor_done_at"] = now
+                # ballot 还在 = 用户还在点赞，继续等
+            honor_done = _AUTO.get("honor_done_at") is not None
+        elif _AUTO.get("honor_done_at") is not None:
+            honor_done = True
+            if not _AUTO.get("honor_done_logged"):
+                _AUTO["honor_done_logged"] = True
+                st["honor"] = (("已点赞 %d 人" % len(_AUTO.get("honored_ids") or []))
+                               if _AUTO.get("honored_ids") else "已跳过点赞")
+        elif ballot is None:
+            if (_AUTO.get("honor_last_at") or tried.get("opt_out")
+                    or now - (_AUTO.get("post_since") or now) >= 1.5):
+                _AUTO["honor_done_at"] = now
+                _AUTO["honor_done_logged"] = True
+                st["honor"] = "本局无点赞界面" if not _AUTO.get("honored_ids") else (
+                    "已点赞 %d 人" % len(_AUTO.get("honored_ids") or []))
+                honor_done = True
+            else:
+                st["honor"] = "等待点赞界面…"
+        else:
+            allies = ballot.get("eligibleAllies") or ballot.get("eligiblePlayers") or []
+            if not isinstance(allies, list):
+                allies = []
+            try:
+                nv = ballot.get("numVotes")
+                if nv is None:
+                    nv = (ballot.get("votePool") or {}).get("votes")
+                num_votes = max(1, int(nv or 1))
+            except (TypeError, ValueError):
+                num_votes = 1
+            honored_now = ballot.get("honoredPlayers") or []
+            honored_set = {str(x) for x in (_AUTO.get("honored_ids") or [])}
+            for hp in honored_now:
+                if isinstance(hp, dict):
+                    sid_h = hp.get("summonerId") or hp.get("summonerID")
+                    if sid_h:
+                        honored_set.add(str(sid_h))
+                elif hp:
+                    honored_set.add(str(hp))
+            my_sid = str(_AUTO.get("my_sid") or "")
+            want_pos = set(cfg.get("honorPositions") or [])
+            pos_map = _AUTO.get("cs_positions") or {}
+            targets = []
+            if want_pos:
+                for p in allies:
+                    if not isinstance(p, dict):
+                        continue
+                    sid = p.get("summonerId") or p.get("summonerID")
+                    if not sid or str(sid) == my_sid or str(sid) in honored_set:
+                        continue
+                    pos = pos_map.get(str(sid), "")
+                    # 记录过分路且不在勾选位置里的跳过；没记录分路（如自定义/匹配）不筛
+                    if pos and pos not in want_pos:
+                        continue
+                    targets.append(p)
+            sent_count = len(_AUTO.get("honored_ids") or [])
+            if targets and sent_count < num_votes:
+                if now - (_AUTO.get("honor_last_at") or 0) >= 0.8:
+                    p = targets[0]
+                    sid = p.get("summonerId") or p.get("summonerID")
+                    body = {"gameId": ballot.get("gameId") or gid,
+                            "honorCategory": "COOL", "summonerId": sid}
+                    if p.get("puuid"):
+                        body["puuid"] = p.get("puuid")
+                    code, _ = client.post("/lol-honor-v2/v1/honor-player", body)
+                    _AUTO["honor_last_at"] = now
+                    _AUTO["honored_ids"].append(str(sid))
+                    pname = (p.get("summonerName") or p.get("gameName")
+                             or p.get("championName") or str(sid))
+                    pos = pos_map.get(str(sid), "")
+                    if code in (200, 204):
+                        _auto_log(now, "honor",
+                                  "已点赞 %s%s" % (pname, ("（%s）" % POS_CN.get(pos, pos)) if pos else ""),
+                                  True, code)
+                        st["honor"] = "已点赞 %s" % pname
+                    else:
+                        st["honor"] = "点赞失败(%s)" % (code or "无响应")
+                        _auto_log(now, "honor",
+                                  "点赞 %s 失败（%s）" % (pname, code or "无响应"), False, code)
+                else:
+                    st["honor"] = "点赞中…"
+            else:
+                # 没有更多目标：票还没用完就跳过剩余点赞，关闭点赞界面
+                if sent_count < num_votes and not tried.get("opt_out"):
+                    code, _ = client.post("/lol-honor-v2/v1/honor-player",
+                                          {"gameId": ballot.get("gameId") or gid,
+                                           "honorCategory": "OPT_OUT", "summonerId": 0})
+                    tried["opt_out"] = "1" if code in (200, 204) else "fail"
+                    _auto_log(now, "honor",
+                              "已跳过剩余点赞（按位置设置）" if code in (200, 204)
+                              else "跳过点赞失败（%s）" % (code or "无响应"),
+                              code in (200, 204), code)
+                _AUTO["honor_done_at"] = now
+                _AUTO["honor_done_logged"] = True
+                st["honor"] = (("已点赞 %d 人" % len(_AUTO.get("honored_ids") or []))
+                               if _AUTO.get("honored_ids") else "无可点赞队友（已跳过）")
+                honor_done = True
+
+        # ---------- 自动回房间（点赞结束后延迟）
+        if not pa_on:
+            st["playAgain"] = "已关闭"
+            return
+        if _AUTO.get("play_again_sent"):
+            st["playAgain"] = "正在返回房间…"
+            return
+        if not honor_done:
+            st["playAgain"] = "等待点赞结束"
+            return
+        if _AUTO.get("play_again_at") is None:
+            _AUTO["play_again_at"] = now + float(cfg.get("playAgainDelay") or 0)
+        remain = (_AUTO["play_again_at"] or now) - now
+        if remain > 0:
+            st["playAgain"] = "%.1f 秒后回房间" % remain
+            return
+        if int(_AUTO.get("play_again_tries") or 0) >= 15:
+            st["playAgain"] = "回房间失败"
+            return
+        code, _ = client.post("/lol-lobby/v2/play-again", {})
+        tries_n = int(_AUTO.get("play_again_tries") or 0) + 1
+        _AUTO["play_again_tries"] = tries_n
+        if code in (200, 204):
+            _AUTO["play_again_sent"] = True
+            st["playAgain"] = "已发送回房间"
+            _auto_log(now, "playAgain", "已自动返回房间（再来一局）", True, code)
+        else:
+            _AUTO["play_again_at"] = now + 2.0
+            st["playAgain"] = "回房间失败，重试中…"
+            if tries_n == 1:
+                _auto_log(now, "playAgain", "返回房间失败（%s），稍后重试" % (code or "无响应"),
+                          False, code)
+            elif tries_n >= 15:
+                _auto_log(now, "playAgain", "自动回房间多次失败，已放弃", False, code)
 
 
 _MONITOR = None

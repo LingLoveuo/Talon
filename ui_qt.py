@@ -2926,6 +2926,85 @@ class ChampPickerDialog(_FramelessDialog):
 
 # ---------------------------------------------------------------- 主窗口
 
+class StreamerRiskDialog(QtWidgets.QDialog):
+    """开启「主播模式战绩补全」前的风险声明：阅读满 5 秒并勾选确认后才能开启。"""
+
+    COUNTDOWN = 5
+
+    def __init__(self, parent, theme, font_family=None):
+        super().__init__(parent)
+        c = THEMES.get(theme, THEMES["dark"])
+        self.setWindowTitle("风险声明")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setStyleSheet(qss(font_family, theme) +
+                           "QDialog{background:%s;border:1px solid %s;}" % (c["bg"], c["border"]))
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(10)
+        title = QtWidgets.QLabel("开启「主播模式战绩补全（实验性）」前请阅读")
+        title.setStyleSheet("font-size:15px;font-weight:700;color:%s;background:transparent;"
+                            % c["title"])
+        v.addWidget(title)
+        body = QtWidgets.QLabel(
+            "1. 英雄联盟自 25.20 版本起，开启「主播模式（隐藏我的名称 / 隐藏我的身份信息）」的玩家身份"
+            "由服务端隐藏，选人与对局中官方接口不再返回其真实 ID 与 puuid。本功能仅尝试读取游戏内"
+            "本地数据接口补全，可能完全无效。\n"
+            "2. 任何绕过官方隐藏机制的行为都可能违反 Riot / 腾讯的第三方工具规则，可能导致账号被处罚"
+            "（包括封禁），风险由使用者自行承担。\n"
+            "3. 本功能不拦截网络流量、不读取游戏内存、不修改客户端文件。\n"
+            "4. 开启后仅在本机生效，可随时关闭。")
+        body.setWordWrap(True)
+        body.setStyleSheet("font-size:12px;color:%s;background:transparent;line-height:150%%;"
+                           % c["text"])
+        v.addWidget(body)
+        self.chk = QtWidgets.QCheckBox("我已阅读并理解上述风险，自愿开启")
+        self.chk.stateChanged.connect(self._sync_btn)
+        v.addWidget(self.chk)
+        row = QtWidgets.QHBoxLayout()
+        self.count_lb = QtWidgets.QLabel("")
+        self.count_lb.setStyleSheet("font-size:12px;color:%s;background:transparent;"
+                                    % c["sub"])
+        row.addWidget(self.count_lb, 1)
+        self.cancel_btn = QtWidgets.QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.ok_btn = QtWidgets.QPushButton("确认开启")
+        self.ok_btn.setEnabled(False)
+        self.ok_btn.clicked.connect(self.accept)
+        row.addWidget(self.cancel_btn)
+        row.addWidget(self.ok_btn)
+        v.addLayout(row)
+        self._remain = int(self.COUNTDOWN)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._update_count()
+        self._timer.start()
+
+    def _tick(self):
+        self._remain = max(0, self._remain - 1)
+        if self._remain <= 0:
+            self._timer.stop()
+        self._update_count()
+        self._sync_btn()
+
+    def _update_count(self):
+        if self._remain > 0:
+            self.count_lb.setText("请阅读声明，%d 秒后可确认开启" % self._remain)
+        else:
+            self.count_lb.setText("已阅读满 5 秒，勾选确认后可开启")
+
+    def _sync_btn(self, *_):
+        self.ok_btn.setEnabled(self._remain <= 0 and self.chk.isChecked())
+
+    def done(self, r):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        super().done(r)
+
+
 class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -3072,8 +3151,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         }
         self._ak_status_busy = False
         self._ak_status_at = 0.0
-        # 自动操作配置（自动接受对局 / 自动预选 / 自动禁用 / 倒计时自动锁定，默认全关）
+        # 自动操作配置（自动接受 / 预选 / 禁用 / 锁定 / 点赞 / 自动回房间 / 主播模式实验性补全，默认全关）
         _aa = cfg.get("autoActions") or {}
+        _hp = _aa.get("honorPositions")
+        if not isinstance(_hp, list):
+            _hp = ["top", "jungle", "middle", "bottom", "utility"]
+        _hp = [p for p in ("top", "jungle", "middle", "bottom", "utility") if p in _hp]
         self._auto = {
             "acceptEnabled": bool(_aa.get("acceptEnabled")),
             "acceptDelay": self._auto_num(_aa.get("acceptDelay"), 1.0),
@@ -3085,6 +3168,11 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "banEnabled": bool(_aa.get("banEnabled")),
             "banDelay": self._auto_num(_aa.get("banDelay"), 1.0),
             "banChampions": self._auto_ids(_aa.get("banChampions")),
+            "honorEnabled": bool(_aa.get("honorEnabled")),
+            "honorPositions": _hp,
+            "playAgainEnabled": bool(_aa.get("playAgainEnabled")),
+            "playAgainDelay": self._auto_num(_aa.get("playAgainDelay"), 3.0),
+            "streamerBypass": bool(_aa.get("streamerBypass")),
         }
         self._auto_status_busy = False
         self._auto_status_at = 0.0
@@ -3668,9 +3756,32 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         h.addWidget(self.auto_accept_sw)
         caal.addWidget(r)
 
+        # 1.5) 自动点赞队友（结算阶段，可按位置筛选）
+        r, h, _ = row_icon("自动点赞队友",
+                           "对局结算时自动给勾选位置的队友点赞；票数用完或没有匹配位置的队友时跳过",
+                           "people", "#e06c9f")
+        self.auto_honor_sw = _switch()
+        h.addWidget(self.auto_honor_sw)
+        caal.addWidget(r)
+
+        r, h, _ = row_icon("点赞哪些位置",
+                           "只给勾选位置的队友点赞（可多选）；全部取消勾选 = 本局不点赞、直接跳过",
+                           "list", "#e06c9f")
+        self.auto_honor_pos = {}
+        for pos_key, pos_label in (("top", "上单"), ("jungle", "打野"),
+                                   ("middle", "中单"), ("bottom", "下路"),
+                                   ("utility", "辅助")):
+            cb = QtWidgets.QCheckBox(pos_label)
+            cb.setChecked(pos_key in (self._auto.get("honorPositions") or []))
+            cb.stateChanged.connect(self._on_auto_changed)
+            self.auto_honor_pos[pos_key] = cb
+            h.addWidget(cb)
+        caal.addWidget(r)
+
         # 2) 自动预选英雄
         r, h, _ = row_icon("自动预选英雄",
-                           "进入选人后延迟片刻，按顺序预选列表里第一个可用英雄（只预选不锁定）",
+                           "进入选人后延迟片刻，按顺序预选列表里第一个可用英雄（只预选不锁定）；"
+                           "仅适配召唤师峡谷，大乱斗 / 海克斯大乱斗等模式不生效",
                            "star", "#5b9dff")
         lb = QtWidgets.QLabel("延迟")
         lb.setObjectName("sub")
@@ -3715,7 +3826,8 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
 
         # 3) 倒计时自动锁定
         r, h, _ = row_icon("倒计时自动锁定",
-                           "轮到自己选人、剩余时间不足设定秒数时自动锁定已预选英雄；没预选则用预选列表第一个可用英雄",
+                           "轮到自己选人、剩余时间不足设定秒数时自动锁定已预选英雄；没预选则用预选列表第一个可用英雄；"
+                           "仅适配召唤师峡谷，大乱斗 / 海克斯大乱斗等模式不生效",
                            "lock", "#6bb700")
         lb = QtWidgets.QLabel("提前")
         lb.setObjectName("sub")
@@ -3730,7 +3842,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         # 4) 自动禁用英雄
         r, h, _ = row_icon("自动禁用英雄",
                            "轮到自己禁用（ban）时延迟片刻，按顺序禁用列表里第一个可用英雄；"
-                           "自定义征召/人机对局可能没有禁用回合",
+                           "仅适配召唤师峡谷，大乱斗 / 海克斯大乱斗等模式不生效",
                            "wrench", "#e05a6a")
         lb = QtWidgets.QLabel("延迟")
         lb.setObjectName("sub")
@@ -3773,6 +3885,31 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         wlv2.addWidget(b_rm2, 0, Qt.AlignTop)
         caal.addWidget(wlw2)
 
+        # 5) 对局结束自动回房间
+        r, h, _ = row_icon("对局结束自动回房间",
+                           "对局结束后自动点「再来一局」回房间；开启自动点赞时在点赞完成后计时，"
+                           "未开启时等点赞界面结束后计时",
+                           "restore", "#4c9aff")
+        lb = QtWidgets.QLabel("延迟")
+        lb.setObjectName("sub")
+        self.auto_playagain_delay = _delay_combo([0, 1, 2, 3, 5, 8, 10, 15, 20, 30],
+                                                 self._auto["playAgainDelay"])
+        self.auto_playagain_sw = _switch()
+        h.addWidget(lb)
+        h.addWidget(self.auto_playagain_delay)
+        h.addWidget(self.auto_playagain_sw)
+        caal.addWidget(r)
+
+        # 6) 主播模式战绩补全（实验性，开启前需阅读风险声明 5 秒）
+        r, h, _ = row_icon("主播模式战绩补全（实验性）",
+                           "尝试通过游戏内本地接口补全已开启主播模式的玩家身份；官方已隐藏身份，可能无效，"
+                           "且存在账号风险（点击开启需先阅读声明 5 秒）",
+                           "info", "#d29922")
+        self.auto_streamer_sw = _switch()
+        self.auto_streamer_sw.clicked.connect(self._on_streamer_switch)
+        h.addWidget(self.auto_streamer_sw)
+        caal.addWidget(r)
+
         # 运行状态 + 最近操作记录（状态文字直接放在副标题位置，保证宽度够换行）
         r, h, self.auto_state_lb = row_icon("运行状态", "全部关闭",
                                             "game", "#d29922")
@@ -3787,8 +3924,10 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         self.auto_log.setStyleSheet("font-size:11px;color:%s;padding:2px 14px;" %
                                     self._c("sub"))
         caal.addWidget(self.auto_log)
-        tip = QtWidgets.QLabel("声明：以上自动操作仅适用于当前常规模式（匹配 / 排位等），"
-                               "不支持经典（旧版本）模式；所有开关默认关闭，开启后只在本机生效。")
+        tip = QtWidgets.QLabel("声明：自动预选英雄、自动禁用英雄、倒计时自动锁定仅适配召唤师峡谷"
+                               "（匹配 / 排位 / 自定义征召等 CLASSIC 地图），极地大乱斗、海克斯大乱斗、"
+                               "斗魂竞技场等模式不会生效；自动接受对局、自动点赞队友、自动回房间不受模式限制。"
+                               "所有开关默认关闭，开启后只在本机生效。")
         tip.setObjectName("sub")
         tip.setWordWrap(True)
         tip.setStyleSheet("font-size:11px;color:%s;padding:4px 6px;" % self._c("muted"))
@@ -3796,10 +3935,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         v.addWidget(caa)
 
         # 所有控件信号统一接到 _on_auto_changed
-        for w in (self.auto_accept_sw, self.auto_pick_sw, self.auto_lock_sw, self.auto_ban_sw):
+        for w in (self.auto_accept_sw, self.auto_honor_sw, self.auto_pick_sw,
+                  self.auto_lock_sw, self.auto_ban_sw, self.auto_playagain_sw):
             w.clicked.connect(self._on_auto_changed)
         for w in (self.auto_accept_delay, self.auto_pick_delay,
-                  self.auto_lock_before, self.auto_ban_delay):
+                  self.auto_lock_before, self.auto_ban_delay,
+                  self.auto_playagain_delay):
             w.currentIndexChanged.connect(self._on_auto_changed)
         self._refresh_auto_ui()
 
@@ -5484,6 +5625,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         aa["lockBefore"] = float(self.auto_lock_before.currentData() or 2.0)
         aa["banEnabled"] = self.auto_ban_sw.isChecked()
         aa["banDelay"] = float(self.auto_ban_delay.currentData() or 0)
+        aa["honorEnabled"] = self.auto_honor_sw.isChecked()
+        aa["honorPositions"] = [k for k, cb in self.auto_honor_pos.items()
+                                if cb.isChecked()]
+        aa["playAgainEnabled"] = self.auto_playagain_sw.isChecked()
+        aa["playAgainDelay"] = float(self.auto_playagain_delay.currentData() or 0)
+        aa["streamerBypass"] = self.auto_streamer_sw.isChecked()
         return aa
 
     def _save_auto(self):
@@ -5501,12 +5648,39 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             "banEnabled": bool(aa.get("banEnabled")),
             "banDelay": float(aa.get("banDelay") or 0),
             "banChampions": list(aa.get("banChampions") or []),
+            "honorEnabled": bool(aa.get("honorEnabled")),
+            "honorPositions": list(aa.get("honorPositions") or []),
+            "playAgainEnabled": bool(aa.get("playAgainEnabled")),
+            "playAgainDelay": float(aa.get("playAgainDelay") or 0),
+            "streamerBypass": bool(aa.get("streamerBypass")),
         }})
         self._refresh_auto_ui()
         self._load_auto_status()
 
     def _on_auto_changed(self, *_):
         self._save_auto()
+
+    def _on_streamer_switch(self, *_):
+        """主播模式战绩补全：关闭立即生效；开启需先阅读风险声明 5 秒并确认。"""
+        aa = getattr(self, "_auto", None)
+        if aa is None or not hasattr(self, "auto_streamer_sw"):
+            return
+        sw = self.auto_streamer_sw
+        was_on = bool(aa.get("streamerBypass"))
+        if was_on and not sw.isChecked():
+            # 关闭不需要声明
+            self._save_auto()
+            return
+        if not was_on and sw.isChecked():
+            dlg = StreamerRiskDialog(self, self._theme,
+                                     getattr(self, "_font_family", None))
+            if dlg.exec_() == QtWidgets.QDialog.Accepted:
+                self._save_auto()
+            else:
+                sw.setChecked(False)
+                self._refresh_auto_ui()
+            return
+        self._refresh_auto_ui()
 
     def _auto_list_style(self, lst):
         """列表去掉整行方框高亮/选中底色，只保留容器边框（高亮改由行内头像圆环负责）。"""
@@ -5566,13 +5740,22 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if not hasattr(self, "auto_accept_sw"):
             return
         self._auto_switch_style(self.auto_accept_sw, aa.get("acceptEnabled"))
+        self._auto_switch_style(self.auto_honor_sw, aa.get("honorEnabled"))
         self._auto_switch_style(self.auto_pick_sw, aa.get("pickEnabled"))
         self._auto_switch_style(self.auto_lock_sw, aa.get("lockEnabled"))
         self._auto_switch_style(self.auto_ban_sw, aa.get("banEnabled"))
+        self._auto_switch_style(self.auto_playagain_sw, aa.get("playAgainEnabled"))
+        self._auto_switch_style(self.auto_streamer_sw, aa.get("streamerBypass"))
+        hp = set(aa.get("honorPositions") or [])
+        for key, cb in (getattr(self, "auto_honor_pos", None) or {}).items():
+            cb.blockSignals(True)
+            cb.setChecked(key in hp)
+            cb.blockSignals(False)
         for cb, key, dft in ((self.auto_accept_delay, "acceptDelay", 1.0),
                              (self.auto_pick_delay, "pickDelay", 1.0),
                              (self.auto_lock_before, "lockBefore", 2.0),
-                             (self.auto_ban_delay, "banDelay", 1.0)):
+                             (self.auto_ban_delay, "banDelay", 1.0),
+                             (self.auto_playagain_delay, "playAgainDelay", 3.0)):
             cb.blockSignals(True)
             val = float(aa.get(key) if aa.get(key) is not None else dft)
             i = cb.findData(val)
@@ -5603,11 +5786,13 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         if kind == "pick":
             title = "选择预选英雄"
             subtitle = ("选中的英雄会按顺序用于自动预选（只预选不锁定）；"
-                        "点击图标选中 / 取消，点「确定」生效。仅适用于当前常规模式，不含经典（旧版本）模式。")
+                        "点击图标选中 / 取消，点「确定」生效。"
+                        "仅适配召唤师峡谷，大乱斗 / 海克斯大乱斗等模式不生效。")
         else:
             title = "选择禁用英雄"
             subtitle = ("选中的英雄会按顺序用于自动禁用（ban）；"
-                        "点击图标选中 / 取消，点「确定」生效。仅适用于当前常规模式，不含经典（旧版本）模式。")
+                        "点击图标选中 / 取消，点「确定」生效。"
+                        "仅适配召唤师峡谷，大乱斗 / 海克斯大乱斗等模式不生效。")
         dlg = ChampPickerDialog(self, title, subtitle, champs,
                                 list(aa.get(key) or []), self.icons, self._theme,
                                 font_family=getattr(self, "_font_family", None))
@@ -5712,24 +5897,33 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         st = d.get("state") or {}
         phase = d.get("phase") or ""
         on_any = any(bool(aa.get(k)) for k in ("acceptEnabled", "pickEnabled",
-                                               "lockEnabled", "banEnabled"))
+                                               "lockEnabled", "banEnabled",
+                                               "honorEnabled", "playAgainEnabled",
+                                               "streamerBypass"))
         if not on_any:
             self.auto_state_lb.setText("全部关闭")
             self.auto_state_lb.setStyleSheet("font-size:12px;font-weight:600;color:%s;" %
                                              c["sub"])
         else:
             ph = PHASE.get(phase, "空闲") if phase else "空闲"
-            active = bool(d.get("active")) and phase in ("ReadyCheck", "ChampSelect")
+            active = bool(d.get("active")) and phase in (
+                "ReadyCheck", "ChampSelect", "PreEndOfGame", "WaitingForStats", "EndOfGame")
             head = "当前阶段：%s%s" % (ph, " · 生效中" if active else "")
             parts = []
             if aa.get("acceptEnabled"):
                 parts.append("接受：" + (st.get("accept") or "等待匹配确认"))
+            if aa.get("honorEnabled"):
+                parts.append("点赞：" + (st.get("honor") or "等待对局结束"))
             if aa.get("pickEnabled"):
                 parts.append("预选：" + (st.get("pick") or "等待进入选人"))
             if aa.get("banEnabled"):
                 parts.append("禁用：" + (st.get("ban") or "等待进入选人"))
             if aa.get("lockEnabled"):
                 parts.append("锁定：" + (st.get("lock") or "等待进入选人"))
+            if aa.get("playAgainEnabled"):
+                parts.append("回房：" + (st.get("playAgain") or "等待对局结束"))
+            if aa.get("streamerBypass"):
+                parts.append("主播补全：" + (st.get("streamer") or "开启（实验性）"))
             self.auto_state_lb.setText(head + ("\n" + "    ".join(parts) if parts else ""))
             self.auto_state_lb.setStyleSheet(
                 "font-size:12px;font-weight:600;color:%s;" %
@@ -5779,7 +5973,7 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
             return None
         return (p.get("puuid"), p.get("name"), p.get("tag"), p.get("kda10"), p.get("ratio"),
                 p.get("level"), p.get("xpPercent"), p.get("loading"),
-                p.get("position"),
+                p.get("position"), p.get("streamerHidden"), p.get("isBot"),
                 tuple(s.get("id") for s in (p.get("spells") or [])),
                 json.dumps(p.get("ranks") or {}, sort_keys=True),
                 tuple((g.get("gameId"), g.get("queueId"), g.get("win"), g.get("position"),
@@ -6022,7 +6216,13 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         top.addWidget(av)
         info = QtWidgets.QVBoxLayout()
         info.setSpacing(1)
-        pname = p.get("name") or ("加载中…" if p.get("loading") else "…")
+        shidden = bool(p.get("streamerHidden"))
+        if shidden:
+            pname = "已隐藏（主播模式）"
+        elif not p.get("name") and p.get("isBot"):
+            pname = "人机"
+        else:
+            pname = p.get("name") or ("加载中…" if p.get("loading") else "…")
         ptag = p.get("tag") or ""
         ppuuid = p.get("puuid") or ""
         full_id = pname + (("#" + ptag) if ptag else "")
@@ -6033,8 +6233,12 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                        12 if compact else 13, True)
         nm.set_colors(self._c("accent") if p.get("isMe") else self._c("text"),
                       self._c("accent_hi"))
-        nm.setToolTip(full_id + " · 点击查看资料")
-        nm.clicked.connect(lambda n=pname, t=ptag, pu=ppuuid: self.open_profile(n, t, pu))
+        if shidden:
+            nm.setToolTip("对方已开启主播模式，身份与战绩已隐藏")
+            nm.clicked.connect(lambda: self.toast.show_msg("对方已开启主播模式，身份与战绩已隐藏"))
+        else:
+            nm.setToolTip(full_id + " · 点击查看资料")
+            nm.clicked.connect(lambda n=pname, t=ptag, pu=ppuuid: self.open_profile(n, t, pu))
         idrow.addWidget(nm)
         idrow.addStretch(1)
         info.addLayout(idrow)
@@ -6131,7 +6335,11 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         head = LinkLabel(_elide(hid, 118, 12, True), 12, True, Qt.AlignCenter)
         head.set_colors(self._c("text"), self._c("accent_hi"))
         head.setToolTip(hid)
-        head.clicked.connect(lambda n=hname, t=htag, pu=ppuuid: self.open_profile(n, t, pu))
+        if shidden:
+            head.setToolTip("对方已开启主播模式，身份与战绩已隐藏")
+            head.clicked.connect(lambda: self.toast.show_msg("对方已开启主播模式，身份与战绩已隐藏"))
+        else:
+            head.clicked.connect(lambda n=hname, t=htag, pu=ppuuid: self.open_profile(n, t, pu))
         col.addWidget(head)
         # 战绩铺满整列：先按模式筛选，再按当前高度算能放几条，有多少放多少
         hide = getattr(self, "_hide_modes", None) or set()
@@ -6185,6 +6393,14 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                                  self.open_profile(n, t, pu, gid))
             cells.append((cell, icon_url, spell_icons))
             col.addWidget(cell, 0)
+        # 主播模式隐藏玩家：没有身份也就查不到战绩，给一个明确占位
+        if shidden and not raw_games:
+            shint = QtWidgets.QLabel("已开启主播模式\n战绩不可见")
+            shint.setAlignment(Qt.AlignCenter)
+            shint.setWordWrap(True)
+            shint.setStyleSheet("color:%s;font-size:%dpx;background:transparent;padding:14px 4px;"
+                                % (self._c("muted"), 11))
+            col.addWidget(shint)
         # 被模式筛选隐藏掉的场次给个说明：否则整列空着 / 只剩一两场时看不出原因
         if hidden_n > 0 and len(shown) < self._bp_fit_n():
             hf = ClickFrame()
