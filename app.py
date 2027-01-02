@@ -61,6 +61,11 @@ _CHAMP_LOCK = {"gid": None, "map": {}}
 # 没有它时每次重建都要为 10 个人各拉 10 多次 LCU 接口，界面会卡住好几秒。
 _PLAYER_CACHE: dict = {}
 _PLAYER_TTL = 120
+# 刚结束的对局：(gameId, 时间)。对局结束时会清空玩家缓存，回到结算页/房间立刻重拉战绩；
+# 若这局还没出现在战绩列表里（LCU / SGP 尚未同步），该玩家缓存只保留 5 秒，自动重试直到出现。
+_PENDING_GAME = None
+_PENDING_GAME_TTL = 5
+_PENDING_GAME_MAX = 180
 
 # ---------------- 房间自动踢人（仅自己是房主时生效）
 
@@ -303,6 +308,7 @@ def _rank_pack(client, m: dict, now: float) -> dict:
 
 def _pack_player_row(client, m: dict, champ_map: dict, now: float) -> dict:
     """拉单个玩家的资料 + 段位 + 近 20 场（带缓存）。不含英雄/锁定等实时字段。"""
+    global _PENDING_GAME
     sid = m.get("summonerId")
     puuid = m.get("puuid")
     ck = str(sid) if sid else (puuid or "")
@@ -395,7 +401,21 @@ def _pack_player_row(client, m: dict, champ_map: dict, now: float) -> dict:
     if ck:
         if len(_PLAYER_CACHE) > 150:
             _PLAYER_CACHE.clear()
-        _PLAYER_CACHE[ck] = (now, dict(row))
+        ttl = _PLAYER_TTL
+        pg = _PENDING_GAME
+        if pg:
+            try:
+                pg_gid, pg_t = pg
+                if now - pg_t > _PENDING_GAME_MAX:
+                    _PENDING_GAME = None
+                elif any(g.get("gameId") == pg_gid for g in games):
+                    _PENDING_GAME = None      # 刚打完的那局已经出现了，恢复正常缓存
+                else:
+                    ttl = _PENDING_GAME_TTL    # 还没出现：5 秒后重拉
+            except Exception:
+                _PENDING_GAME = None
+        # 用「提前过期」的方式让这条缓存只活 ttl 秒
+        _PLAYER_CACHE[ck] = (now - (_PLAYER_TTL - ttl), dict(row))
     return row
 
 
@@ -426,6 +446,8 @@ class GameMonitor(threading.Thread):
         self._rank_inflight = set()
         self._rank_failed = {}
         self._last_rows = {}
+        self._prev_phase = ""
+        self._game_gid = None
         self._me = (0.0, {})
         self._champ_map = (0.0, {})
 
@@ -479,6 +501,22 @@ class GameMonitor(threading.Thread):
             self._rank_failed[ck] = time.time()
         finally:
             self._rank_inflight.discard(ck)
+
+    def _note_phase(self, flow_phase: str, gid, now: float):
+        """阶段变化处理：离开对局（InProgress / GameStart / Reconnect）时清掉战绩缓存，
+        这样回到结算页 / 房间的第一时间就会重新拉取，刚打完的那一局能立刻出现。
+        """
+        global _PENDING_GAME
+        in_game = flow_phase in ("InProgress", "GameStart", "Reconnect")
+        if in_game:
+            if gid:
+                self._game_gid = gid
+        elif self._prev_phase in ("InProgress", "GameStart", "Reconnect"):
+            _PLAYER_CACHE.clear()
+            if self._game_gid:
+                _PENDING_GAME = (self._game_gid, now)
+            self._game_gid = None
+        self._prev_phase = flow_phase
 
     def _tick(self):
         global _CHAMP_LOCK
@@ -549,6 +587,9 @@ class GameMonitor(threading.Thread):
             gid = None
             source = "lobby"
 
+        # 对局结束：清掉战绩缓存，回到房间/结算页立刻重拉（刚打完的局要马上出现）
+        self._note_phase(flow_phase, gid, now)
+
         # 当前账号信息 5 秒缓存一次
         if now - self._me[0] > 5:
             me = client.me()
@@ -588,6 +629,9 @@ class GameMonitor(threading.Thread):
                         if key:
                             _CHAMP_LOCK["map"][key] = cid
         lock_map = _CHAMP_LOCK["map"]
+        # 游戏进行中不需要反复重拉战绩：此时战绩不会变，重拉只会把旧数据又缓存一遍；
+        # 对局结束后 _note_phase 会清缓存并重新拉取。
+        in_game_now = flow_phase in ("InProgress", "GameStart", "Reconnect")
 
         def build_rows(members):
             rows = []
@@ -603,14 +647,15 @@ class GameMonitor(threading.Thread):
                         self._last_rows[ck] = row
                 else:
                     row = dict(old) if old is not None else _placeholder_row()
+                    need_fetch = (not in_game_now) or old is None
                     # 资料/段位先单独快速预取（2 个 GET），不等 20 场战绩
-                    if ck and ck not in self._rank_inflight:
+                    if need_fetch and ck and ck not in self._rank_inflight:
                         rh = _RANK_CACHE.get(ck)
                         if not rh or now - rh[0] >= _RANK_TTL:
                             if now - self._rank_failed.get(ck, 0) > 3:
                                 self._rank_inflight.add(ck)
                                 self._rank_pool.submit(self._fetch_rank, client, m, ck)
-                    if ck and ck not in self._inflight and now - self._failed.get(ck, 0) > 5:
+                    if need_fetch and ck and ck not in self._inflight and now - self._failed.get(ck, 0) > 5:
                         self._inflight.add(ck)
                         self._pool.submit(self._fetch, client, m, ck)
                 # 段位/名字缓存已就绪（轻量预取先到）→ 立刻覆盖，名字和段位不用等战绩

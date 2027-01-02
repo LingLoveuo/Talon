@@ -24,7 +24,7 @@ import zipfile
 
 from core import paths
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 # 默认更新源：GitHub 仓库 Releases 最新版接口（软件页填了 updateUrl 时以页面为准）
 UPDATE_URL_DEFAULT = "https://api.github.com/repos/LingLoveuo/Talon/releases/latest"
 
