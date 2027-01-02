@@ -312,6 +312,107 @@ class ClickFrame(QtWidgets.QFrame):
         super().mouseReleaseEvent(ev)
 
 
+class _BpGameCell(QtWidgets.QWidget):
+    """战绩矩阵里的一条战绩格：纯 QPainter 自绘。
+
+    原来一格要 9 个控件 + 3 个布局，50 格重建一次要 0.5 秒，界面明显卡顿；
+    合成一个自绘控件后重建只要几十毫秒，观感保持不变。
+    """
+    clicked = pyqtSignal()
+
+    def __init__(self, win: bool, champ_pix, date_s: str, mode_s: str, kda_s: str,
+                 role_pix, spell_pixs, height: int, colors: dict, font_family: str,
+                 tip: str = ""):
+        super().__init__()
+        self._bg = colors["win"] if win else colors["lose"]
+        self._hov = colors["win_hover"] if win else colors["lose_hover"]
+        self._hi = colors["hi"]
+        self._text_col = colors["text"]
+        self._sub_col = colors["sub"]
+        self._champ = champ_pix
+        self._date = date_s or ""
+        self._mode = mode_s or ""
+        self._kda = kda_s or ""
+        self._role = role_pix
+        self._spells = [p for p in (spell_pixs or []) if p is not None and not p.isNull()]
+        self._ff = font_family or ""
+        self._hover = False
+        self.setFixedHeight(int(height))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        if tip:
+            self.setToolTip(tip)
+
+    def set_icons(self, champ_pix, spell_pixs):
+        """图标异步下载完成后就地换图，不重建控件。"""
+        self._champ = champ_pix
+        self._spells = [p for p in (spell_pixs or []) if p is not None and not p.isNull()]
+        self.update()
+
+    def enterEvent(self, ev):
+        self._hover = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hover = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.rect().contains(ev.pos()):
+            self.clicked.emit()
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def paintEvent(self, ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        # 圆角底色（胜/负），悬停时提亮 + 描边
+        r = QtCore.QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
+        p.setPen(QtGui.QPen(QtGui.QColor(self._hi), 1) if self._hover else QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(self._hov if self._hover else self._bg))
+        p.drawRoundedRect(r, 6, 6)
+        # 英雄头像（已裁圆）
+        if self._champ is not None and not self._champ.isNull():
+            p.drawPixmap(4, int((h - 32) / 2), self._champ)
+        # 右侧：分路 + 召唤师技能竖排
+        icons = ([self._role] if self._role is not None and not self._role.isNull() else []) + self._spells
+        ix = w - 4 - 15
+        if icons:
+            total = len(icons) * 15 + (len(icons) - 1) * 1
+            iy = int((h - total) / 2)
+            for ip in icons:
+                p.drawPixmap(ix, iy, ip)
+                iy += 16
+        # 中间三行：日期 / 模式 / KDA
+        tx0 = 4 + 32 + 5
+        tx1 = w - (4 + 15 + 5 if icons else 4)
+        tw = max(12, tx1 - tx0)
+        f = QtGui.QFont(self._ff) if self._ff else QtGui.QFont(self.font())
+        f.setPixelSize(11)
+        fm = QtGui.QFontMetricsF(f)
+        lh = fm.height()
+        y = (h - lh * 3) / 2.0
+        lines = ((self._date, self._text_col, False),
+                 (self._mode, self._sub_col, False),
+                 (self._kda, self._text_col, True))
+        for txt, col, bold in lines:
+            if txt:
+                f2 = QtGui.QFont(f)
+                if bold:
+                    f2.setWeight(QtGui.QFont.DemiBold)
+                p.setFont(f2)
+                p.setPen(QtGui.QColor(col))
+                p.drawText(QtCore.QRectF(tx0, y, tw, lh),
+                           int(Qt.AlignHCenter | Qt.AlignVCenter), txt)
+            y += lh
+        p.end()
+
+
 class _NavFrame(QtWidgets.QFrame):
     """侧栏浮层外框：宽度动画时同步内层（固定 200px 宽）的右边距，
     按钮/选中框的右边缘始终贴着侧栏右边缘，收起后不会露出被裁一半的选中框。"""
@@ -1584,6 +1685,12 @@ class _TipFilter(QtCore.QObject):
         if self.bubble.isVisible():
             self.bubble.hide()
 
+    def hide_now(self):
+        """界面重建时主动收起气泡（并清掉 owner，避免指向已被删除的控件）。"""
+        self._owner = None
+        if self.bubble.isVisible():
+            self.bubble.hide()
+
     def eventFilter(self, obj, ev):
         t = ev.type()
         if t == QtCore.QEvent.ToolTip:
@@ -1593,6 +1700,10 @@ class _TipFilter(QtCore.QObject):
             except Exception:
                 txt = ""
             if txt:
+                # 界面正在重建（战绩矩阵刷新）：控件被替换会再次触发 ToolTip，静默期内不弹
+                if time.time() < getattr(self._win, "_tip_quiet_until", 0.0):
+                    self._owner = obj
+                    return True
                 self._owner = obj
                 self.bubble.show_tip(txt, ev.globalPos(),
                                      getattr(self._win, "_theme", "dark"),
@@ -4184,9 +4295,9 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         self.upd_btn.clicked.connect(lambda: self.on_check_update(manual=True))
         h.addWidget(self.upd_btn)
         c3l.addWidget(r)
-        r, h, sub = row("更新源地址", "version.json 链接或 GitHub Releases 最新版接口，留空则使用默认源（GitHub 仓库 Releases）")
+        r, h, sub = row("更新源地址", "留空使用默认更新源；需要自定义时填 version.json 链接")
         self.upd_url_edit = QtWidgets.QLineEdit()
-        self.upd_url_edit.setPlaceholderText("https://.../version.json")
+        self.upd_url_edit.setPlaceholderText("留空使用默认更新源")
         self.upd_url_edit.setFixedWidth(300)
         self.upd_url_edit.editingFinished.connect(self.on_save_update_url)
         h.addWidget(self.upd_url_edit)
@@ -4626,6 +4737,21 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
                         else:
                             lb.setPixmap(pix.scaled(sz, sz, Qt.KeepAspectRatio,
                                                     Qt.SmoothTransformation))
+                except RuntimeError:
+                    pass
+            for item in list(getattr(self, "_bp_cells", []) or []):
+                try:
+                    cell, icon_url, spell_icons = item[0], item[1], item[2]
+                    cp = self.icons.pixmap(icon_url, 32) if icon_url else None
+                    if cp is not None:
+                        cp = _round_pixmap(cp, 32)
+                    sps = []
+                    for sicon in spell_icons:
+                        spix = self.icons.pixmap(sicon, 15) if sicon else None
+                        if spix is not None:
+                            sps.append(spix.scaled(15, 15, Qt.KeepAspectRatio,
+                                                   Qt.SmoothTransformation))
+                    cell.set_icons(cp, sps)
                 except RuntimeError:
                     pass
         lcu = st.get("lcu") or {}
@@ -5520,23 +5646,27 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         self._bp_sig = None
         self.render_bp()
 
-    def _bp_struct_sig(self, d, team):
-        """决定控件结构/内容的签名：变了才重建（新对局、有人进出、战绩刷新）。"""
-        def p_sig(p):
-            if p is None:
-                return None
-            return (p.get("puuid"), p.get("name"), p.get("tag"), p.get("kda10"), p.get("ratio"),
-                    p.get("level"), p.get("xpPercent"), p.get("loading"),
-                    p.get("position"),
-                    tuple(s.get("id") for s in (p.get("spells") or [])),
-                    json.dumps(p.get("ranks") or {}, sort_keys=True),
-                    tuple((g.get("gameId"), g.get("queueId"), g.get("win"), g.get("position"),
-                           tuple(s.get("id") for s in (g.get("spells") or [])))
-                          for g in (p.get("games") or [])))
+    def _bp_player_sig(self, p):
+        if p is None:
+            return None
+        return (p.get("puuid"), p.get("name"), p.get("tag"), p.get("kda10"), p.get("ratio"),
+                p.get("level"), p.get("xpPercent"), p.get("loading"),
+                p.get("position"),
+                tuple(s.get("id") for s in (p.get("spells") or [])),
+                json.dumps(p.get("ranks") or {}, sort_keys=True),
+                tuple((g.get("gameId"), g.get("queueId"), g.get("win"), g.get("position"),
+                       tuple(s.get("id") for s in (g.get("spells") or [])))
+                      for g in (p.get("games") or [])))
+
+    def _bp_layout_sig(self, d, team):
         return (d.get("gameId"), self._bp_side, d.get("phase"),
                 self._bp_fit_n(), self._bp_cell_h(), self._bp_compact_players(),
-                tuple(sorted(getattr(self, "_hide_modes", ()) or ())),
-                tuple(p_sig(p) for p in team))
+                tuple(sorted(getattr(self, "_hide_modes", ()) or ())))
+
+    def _bp_struct_sig(self, d, team):
+        """决定控件结构/内容的签名：变了才重建（新对局、有人进出、战绩刷新）。"""
+        return (self._bp_layout_sig(d, team),
+                tuple(self._bp_player_sig(p) for p in team))
 
     # 战绩小格尺寸：每列最多固定显示 10 场（不滚动）；窗口很矮时少放几行、格子不缩到放不下文字
     _BP_ROWS = 10
@@ -5637,322 +5767,315 @@ class MainWindow(_FramelessMixin, QtWidgets.QMainWindow):
         # 固定留 5 个位置，不足的用空占位（Seraphine 风格）
         while len(team) < 5:
             team.append(None)
-        self.bp_scroll.show()
-        self.live_empty.hide()
+        if self.bp_scroll.isHidden():
+            self.bp_scroll.show()
+        if not self.live_empty.isHidden():
+            self.live_empty.hide()
         self.bp_title.setText(self._bp_title_text(d))
-        ssig = self._bp_struct_sig(d, team)
-        lsig = self._bp_live_sig_of(team)
+        lsig = self._bp_layout_sig(d, team)
+        psigs = tuple(self._bp_player_sig(p) for p in team)
+        ssig = (lsig, psigs)
+        live = self._bp_live_sig_of(team)
         if ssig == getattr(self, "_bp_sig", None):
-            if lsig != getattr(self, "_bp_live_sig", None):
-                self._bp_live_sig = lsig
+            if live != getattr(self, "_bp_live_sig", None):
+                self._bp_live_sig = live
                 self._bp_apply_live(team, d)
             return
+        # 布局没变、槽位齐全时只替换数据变了的槽位（谁的数据到了只重画谁）；否则整块重建
+        same_layout = (lsig == getattr(self, "_bp_lsig", None)
+                       and getattr(self, "_bp_psigs", None) is not None
+                       and self.bp_players.count() == 5 and self.bp_cols.count() == 5)
         self._bp_sig = ssig
-        self._bp_live_sig = lsig
-        self._bp_cards = []
-        self._bp_icon_labels = []
-
-        while self.bp_players.count():
-            it = self.bp_players.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        while self.bp_cols.count():
-            it = self.bp_cols.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-
-        SLOTS = 5
+        self._bp_live_sig = live
+        # 重建期间鼠标底下的控件会被替换：收起提示气泡并静默一会儿，避免提示反复弹出
+        try:
+            self._tip_filter.hide_now()
+            self._tip_quiet_until = time.time() + 1.2
+        except Exception:
+            pass
+        # 胜/负格子的配色只算一次，所有战绩格共用
+        _cw, _cl = self._c("win"), self._c("lose")
+        cell_colors = {
+            "win": _cw, "lose": _cl,
+            "win_hover": _hover_bg(_cw, self._theme),
+            "lose_hover": _hover_bg(_cl, self._theme),
+            "hi": self._c("hi"), "lo": self._c("lo"),
+            "text": self._c("text"), "sub": self._c("sub"),
+        }
         compact = self._bp_compact_players()
-        for idx in range(SLOTS):
-            p = team[idx]
-            if p is None:
-                # 左侧灰色空位（和真实卡片一样可伸展，房间缺人时高度也对齐）
-                empty = QtWidgets.QFrame()
-                empty.setObjectName("card")
-                empty.setMinimumHeight(58 if compact else 104)
-                empty.setStyleSheet("QFrame#card{background:%s;border:1px dashed %s;border-radius:8px;}" %
-                                    (self._c("list"), self._c("border")))
-                self.bp_players.addWidget(empty)
-                self._bp_cards.append(None)
-                # 右侧空列：占位保持 5 列对齐
-                ew = QtWidgets.QFrame()
-                ew.setObjectName("bpcol")
-                ew.setStyleSheet(
-                    "QFrame#bpcol{background:transparent;border:1px dashed %s;"
-                    "border-radius:10px;}" % self._c("border"))
-                self.bp_cols.addWidget(ew, 1)
-                continue
+        cell_h = self._bp_cell_h()
+        if not same_layout:
+            self._bp_cards = [None] * 5
+            self._bp_slot_cells = [[] for _ in range(5)]
+            self._bp_slot_icons = [[] for _ in range(5)]
+            while self.bp_players.count():
+                it = self.bp_players.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            while self.bp_cols.count():
+                it = self.bp_cols.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            for idx in range(5):
+                lw, rw = self._bp_build_slot(idx, team[idx], d, compact, cell_h, cell_colors)
+                self.bp_players.addWidget(lw)
+                self.bp_cols.addWidget(rw, 1)
+            self._bp_lsig = lsig
+            self._bp_psigs = psigs
+        else:
+            old = self._bp_psigs
+            for idx in range(5):
+                if old[idx] == psigs[idx]:
+                    continue
+                lw, rw = self._bp_build_slot(idx, team[idx], d, compact, cell_h, cell_colors)
+                it = self.bp_players.takeAt(idx)
+                if it and it.widget():
+                    it.widget().deleteLater()
+                self.bp_players.insertWidget(idx, lw)
+                it = self.bp_cols.takeAt(idx)
+                if it and it.widget():
+                    it.widget().deleteLater()
+                self.bp_cols.insertWidget(idx, rw, 1)
+            self._bp_psigs = psigs
+        self._bp_icon_labels = [x for lst in self._bp_slot_icons for x in lst]
+        self._bp_cells = [x for lst in self._bp_slot_cells for x in lst]
+        if not same_layout:
+            # 布局刚变化时尺寸要等这一轮事件循环才稳定：马上再校一次，免得 1 秒后突然又重建一下
+            QtCore.QTimer.singleShot(0, self._bp_after_layout)
 
-            # ---- 左侧玩家卡：头像 + 可点击 ID + KDA + 双队列段位 ----
-            # 整卡不做选中/悬停高亮，只有 ID 可点（看战绩点右边列表就行）
-            pf = QtWidgets.QFrame()
-            pf.setObjectName("card")
-            pf.setStyleSheet("QFrame#card{background:%s;border:1px solid %s;}" %
-                             (self._c("card"), self._c("border")))
-            pl = QtWidgets.QVBoxLayout(pf)
-            pl.setContentsMargins(*((6, 4, 6, 4) if compact else (8, 7, 8, 7)))
-            pl.setSpacing(2 if compact else 4)
-            top = QtWidgets.QHBoxLayout()
-            top.setSpacing(5 if compact else 8)
-            # 头像右下角等级圆标（恢复经典样式：经验环 + 等级小圆）
-            av = AvatarBadge(self._bp_avatar_pix(p, d), p.get("level") or 0,
-                             p.get("xpPercent") or 0, 36 if compact else 46, badge=True)
-            top.addWidget(av)
-            info = QtWidgets.QVBoxLayout()
-            info.setSpacing(1)
-            pname = p.get("name") or ("加载中…" if p.get("loading") else "…")
-            ptag = p.get("tag") or ""
-            ppuuid = p.get("puuid") or ""
-            full_id = pname + (("#" + ptag) if ptag else "")
-            idrow = QtWidgets.QHBoxLayout()
-            idrow.setSpacing(3)
-            # 整个 ID（名字#tag）作为一个可点击链接：本人用强调色，其它人普通色，悬停高亮
-            nm = LinkLabel(_elide(full_id, 118, 12 if compact else 13, True),
-                           12 if compact else 13, True)
-            nm.set_colors(self._c("accent") if p.get("isMe") else self._c("text"),
-                          self._c("accent_hi"))
-            nm.setToolTip(full_id + " · 点击查看资料")
-            nm.clicked.connect(lambda n=pname, t=ptag, pu=ppuuid: self.open_profile(n, t, pu))
-            idrow.addWidget(nm)
-            idrow.addStretch(1)
-            info.addLayout(idrow)
-            krow = QtWidgets.QHBoxLayout()
-            krow.setSpacing(3)
-            krow.addSpacing(5)          # KDA 往右挪一点，别贴着头像
-            # 近 10 把峡谷（匹配/排位）平均 KDA，例如 2.4；只显示数字，悬停说明算法
-            k10 = p.get("kda10") or ""
-            kda = QtWidgets.QLabel(k10 or "—")
-            kda.setToolTip("近十场峡谷 (K+A)/D" if k10 else "近十场没有峡谷对局")
-            kda.setStyleSheet("color:%s;font-size:%dpx;font-weight:600;background:transparent;"
-                              % (self._c("sub"), 11 if compact else 12))
-            krow.addWidget(kda)
-            krow.addStretch(1)
-            # 这一把的分路图标 + 两个召唤师技能（空间有限只放图标，悬停看名称）
-            _isz = 13 if compact else 16
-            pos = (p.get("position") or "").lower()
-            if pos:
-                rp = role_pixmap(pos, _isz)
-                if rp is not None:
-                    rl = QtWidgets.QLabel()
-                    rl.setPixmap(rp)
-                    rl.setFixedSize(_isz, _isz)
-                    rl.setToolTip("分路：%s" % POS.get(pos, "补位"))
-                    krow.addWidget(rl)
-            for sp in (p.get("spells") or [])[:2]:
+    def _bp_after_layout(self):
+        try:
+            if self._bp_data:
+                self.render_bp()
+        except RuntimeError:
+            pass
+
+    def _bp_build_slot(self, idx, p, d, compact, cell_h, cell_colors):
+        """构建第 idx 个位置（左边玩家卡 + 右边战绩列），返回 (左控件, 右控件)。"""
+        self._bp_slot_cells[idx] = []
+        self._bp_slot_icons[idx] = []
+        if p is None:
+            # 左侧灰色空位（和真实卡片一样可伸展，房间缺人时高度也对齐）
+            empty = QtWidgets.QFrame()
+            empty.setObjectName("card")
+            empty.setMinimumHeight(58 if compact else 104)
+            empty.setStyleSheet("QFrame#card{background:%s;border:1px dashed %s;border-radius:8px;}" %
+                                (self._c("list"), self._c("border")))
+            self._bp_cards[idx] = None
+            # 右侧空列：占位保持 5 列对齐
+            ew = QtWidgets.QFrame()
+            ew.setObjectName("bpcol")
+            ew.setStyleSheet(
+                "QFrame#bpcol{background:transparent;border:1px dashed %s;"
+                "border-radius:10px;}" % self._c("border"))
+            return empty, ew
+
+        icons = self._bp_slot_icons[idx]   # (控件, 图标url, 尺寸, 是否裁圆)：图标下载完就地换图
+        # ---- 左侧玩家卡：头像 + 可点击 ID + KDA + 双队列段位 ----
+        # 整卡不做选中/悬停高亮，只有 ID 可点（看战绩点右边列表就行）
+        pf = QtWidgets.QFrame()
+        pf.setObjectName("card")
+        pf.setStyleSheet("QFrame#card{background:%s;border:1px solid %s;}" %
+                         (self._c("card"), self._c("border")))
+        pl = QtWidgets.QVBoxLayout(pf)
+        pl.setContentsMargins(*((6, 4, 6, 4) if compact else (8, 7, 8, 7)))
+        pl.setSpacing(2 if compact else 4)
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(5 if compact else 8)
+        # 头像右下角等级圆标（恢复经典样式：经验环 + 等级小圆）
+        av = AvatarBadge(self._bp_avatar_pix(p, d), p.get("level") or 0,
+                         p.get("xpPercent") or 0, 36 if compact else 46, badge=True)
+        top.addWidget(av)
+        info = QtWidgets.QVBoxLayout()
+        info.setSpacing(1)
+        pname = p.get("name") or ("加载中…" if p.get("loading") else "…")
+        ptag = p.get("tag") or ""
+        ppuuid = p.get("puuid") or ""
+        full_id = pname + (("#" + ptag) if ptag else "")
+        idrow = QtWidgets.QHBoxLayout()
+        idrow.setSpacing(3)
+        # 整个 ID（名字#tag）作为一个可点击链接：本人用强调色，其它人普通色，悬停高亮
+        nm = LinkLabel(_elide(full_id, 118, 12 if compact else 13, True),
+                       12 if compact else 13, True)
+        nm.set_colors(self._c("accent") if p.get("isMe") else self._c("text"),
+                      self._c("accent_hi"))
+        nm.setToolTip(full_id + " · 点击查看资料")
+        nm.clicked.connect(lambda n=pname, t=ptag, pu=ppuuid: self.open_profile(n, t, pu))
+        idrow.addWidget(nm)
+        idrow.addStretch(1)
+        info.addLayout(idrow)
+        krow = QtWidgets.QHBoxLayout()
+        krow.setSpacing(3)
+        krow.addSpacing(5)          # KDA 往右挪一点，别贴着头像
+        # 近 10 把峡谷（匹配/排位）平均 KDA，例如 2.4；只显示数字，悬停说明算法
+        k10 = p.get("kda10") or ""
+        kda = QtWidgets.QLabel(k10 or "—")
+        kda.setToolTip("近十场峡谷 (K+A)/D" if k10 else "近十场没有峡谷对局")
+        kda.setStyleSheet("color:%s;font-size:%dpx;font-weight:600;background:transparent;"
+                          % (self._c("sub"), 11 if compact else 12))
+        krow.addWidget(kda)
+        krow.addStretch(1)
+        # 这一把的分路图标 + 两个召唤师技能（空间有限只放图标，悬停看名称）
+        _isz = 13 if compact else 16
+        pos = (p.get("position") or "").lower()
+        if pos:
+            rp = role_pixmap(pos, _isz)
+            if rp is not None:
+                rl = QtWidgets.QLabel()
+                rl.setPixmap(rp)
+                rl.setFixedSize(_isz, _isz)
+                rl.setToolTip("分路：%s" % POS.get(pos, "补位"))
+                krow.addWidget(rl)
+        for sp in (p.get("spells") or [])[:2]:
+            sicon = sp.get("icon") or ""
+            sl = QtWidgets.QLabel()
+            sl.setFixedSize(_isz, _isz)
+            spix = self.icons.pixmap(sicon, _isz) if sicon else None
+            if spix is not None:
+                sl.setPixmap(spix.scaled(_isz, _isz, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            sl.setToolTip(sp.get("name") or "召唤师技能")
+            icons.append((sl, sicon, _isz, False))
+            krow.addWidget(sl)
+        info.addLayout(krow)
+        clb = QtWidgets.QLabel()
+        ctxt, ccol = self._bp_champ_text(p)
+        clb.setText(ctxt)
+        if not ctxt:
+            clb.setVisible(False)      # 没有英雄文字时先隐藏再加入布局（避免加入后再触发布局）
+        clb.setStyleSheet("font-size:%dpx;background:transparent;color:%s;"
+                          % (10 if compact else 11, ccol or self._c("sub")))
+        info.addWidget(clb)
+        top.addLayout(info, 1)
+        pl.addLayout(top)
+
+        ranks = p.get("ranks") or {}
+        _rh = 14 if compact else 20
+        _rf = 10 if compact else 12
+        for rlabel, rkey in (("单双", "solo"), ("灵活", "flex")):
+            rk = ranks.get(rkey) or {}
+            tier = rk.get("tier") or ""
+            name = TIERS.get(tier, "")
+            div = DIVS.get(rk.get("division"), "")
+            if tier in ("MASTER", "GRANDMASTER", "CHALLENGER"):
+                text = name + " %dLP" % (rk.get("lp") or 0)
+            else:
+                text = name + div + " %d" % (rk.get("lp") or 0) if name else "未定级"
+            rowr = QtWidgets.QHBoxLayout()
+            rowr.setSpacing(4 if compact else 5)
+            # 标签在前：单双 [图标] 璀璨钻石IV 50
+            lb = QtWidgets.QLabel(rlabel)
+            lb.setStyleSheet("color:%s;font-size:%dpx;" % (self._c("sub"), _rf))
+            rowr.addWidget(lb)
+            badge = QtWidgets.QLabel()
+            rp = rank_pixmap(tier, _rh)
+            if rp:
+                badge.setPixmap(rp)
+                badge.setFixedSize(rp.width(), _rh)
+            else:
+                badge.setFixedSize(_rh, _rh)
+            rowr.addWidget(badge)
+            rl = QtWidgets.QLabel(text)
+            rl.setStyleSheet("color:%s;font-size:%dpx;" % (rank_color(tier), _rf))
+            rowr.addWidget(rl)
+            rowr.addStretch(1)
+            pl.addLayout(rowr)
+        self._bp_cards[idx] = {"avatar": av, "champ_lb": clb}
+
+        # ---- 一列战绩：独立外框 + 顶部玩家名 + 战绩条 ----
+        cw = QtWidgets.QFrame()
+        cw.setObjectName("bpcol")
+        cw.setStyleSheet(
+            "QFrame#bpcol{background:%s;border:1px solid %s;border-radius:10px;}"
+            "QFrame#bpcol:hover{border-color:%s;}"
+            % (self._c("list"), self._c("line"), self._c("accent")))
+        col = QtWidgets.QVBoxLayout(cw)
+        col.setContentsMargins(6, 7, 6, 7)
+        col.setSpacing(4)
+        hname = p.get("name") or "…"
+        htag = p.get("tag") or ""
+        hid = hname + (("#" + htag) if htag else "")
+        head = LinkLabel(_elide(hid, 118, 12, True), 12, True, Qt.AlignCenter)
+        head.set_colors(self._c("text"), self._c("accent_hi"))
+        head.setToolTip(hid)
+        head.clicked.connect(lambda n=hname, t=htag, pu=ppuuid: self.open_profile(n, t, pu))
+        col.addWidget(head)
+        # 战绩铺满整列：先按模式筛选，再按当前高度算能放几条，有多少放多少
+        hide = getattr(self, "_hide_modes", None) or set()
+        raw_games = p.get("games") or []
+        games = [g for g in raw_games
+                 if (g.get("modeLabel") or g.get("mode") or "其他") not in hide]
+        hidden_n = len(raw_games) - len(games)
+        shown = games[:self._bp_fit_n()]
+        cells = self._bp_slot_cells[idx]
+        for g in shown:
+            gid_s = str(g.get("gameId") or "")
+            gpos = (g.get("position") or "").lower()
+            if gpos not in ("top", "jungle", "middle", "bottom", "utility"):
+                gpos = ""
+            gspells = [s for s in (g.get("spells") or []) if s.get("icon")][:2]
+            tip_parts = [g.get("champion") or ""]
+            if gpos:
+                tip_parts.append(POS.get(gpos, "补位"))
+            snames = [s.get("name") for s in gspells if s.get("name")]
+            if snames:
+                tip_parts.append("/".join(snames))
+            icon_url = g.get("championIcon") or ""
+            cpix = self.icons.pixmap(icon_url, 32)
+            if cpix is not None:
+                # 裁成圆形，避免显示不全
+                cpix = _round_pixmap(cpix, 32)
+            rp = role_pixmap(gpos, 15) if gpos else None
+            spell_pixs, spell_icons = [], []
+            for sp in gspells:
                 sicon = sp.get("icon") or ""
-                sl = QtWidgets.QLabel()
-                sl.setFixedSize(_isz, _isz)
-                spix = self.icons.pixmap(sicon, _isz) if sicon else None
+                spix = self.icons.pixmap(sicon, 15)
+                spell_icons.append(sicon)
                 if spix is not None:
-                    sl.setPixmap(spix.scaled(_isz, _isz, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                sl.setToolTip(sp.get("name") or "召唤师技能")
-                self._bp_icon_labels.append((sl, sicon, _isz, False))
-                krow.addWidget(sl)
-            info.addLayout(krow)
-            clb = QtWidgets.QLabel()
-            ctxt, ccol = self._bp_champ_text(p)
-            clb.setText(ctxt)
-            clb.setVisible(bool(ctxt))
-            clb.setStyleSheet("font-size:%dpx;background:transparent;color:%s;"
-                              % (10 if compact else 11, ccol or self._c("sub")))
-            info.addWidget(clb)
-            top.addLayout(info, 1)
-            pl.addLayout(top)
-
-            ranks = p.get("ranks") or {}
-            _rh = 14 if compact else 20
-            _rf = 10 if compact else 12
-            for rlabel, rkey in (("单双", "solo"), ("灵活", "flex")):
-                rk = ranks.get(rkey) or {}
-                tier = rk.get("tier") or ""
-                name = TIERS.get(tier, "")
-                div = DIVS.get(rk.get("division"), "")
-                if tier in ("MASTER", "GRANDMASTER", "CHALLENGER"):
-                    text = name + " %dLP" % (rk.get("lp") or 0)
-                else:
-                    text = name + div + " %d" % (rk.get("lp") or 0) if name else "未定级"
-                rowr = QtWidgets.QHBoxLayout()
-                rowr.setSpacing(4 if compact else 5)
-                # 标签在前：单双 [图标] 璀璨钻石IV 50
-                lb = QtWidgets.QLabel(rlabel)
-                lb.setStyleSheet("color:%s;font-size:%dpx;" % (self._c("sub"), _rf))
-                rowr.addWidget(lb)
-                badge = QtWidgets.QLabel()
-                rp = rank_pixmap(tier, _rh)
-                if rp:
-                    badge.setPixmap(rp)
-                    badge.setFixedSize(rp.width(), _rh)
-                else:
-                    badge.setFixedSize(_rh, _rh)
-                rowr.addWidget(badge)
-                rl = QtWidgets.QLabel(text)
-                rl.setStyleSheet("color:%s;font-size:%dpx;" % (rank_color(tier), _rf))
-                rowr.addWidget(rl)
-                rowr.addStretch(1)
-                pl.addLayout(rowr)
-            self.bp_players.addWidget(pf)
-            self._bp_cards.append({"avatar": av, "champ_lb": clb})
-
-            # ---- 一列战绩：独立外框 + 顶部玩家名 + 战绩条 ----
-            cw = QtWidgets.QFrame()
-            cw.setObjectName("bpcol")
-            cw.setStyleSheet(
-                "QFrame#bpcol{background:%s;border:1px solid %s;border-radius:10px;}"
-                "QFrame#bpcol:hover{border-color:%s;}"
-                % (self._c("list"), self._c("line"), self._c("accent")))
-            col = QtWidgets.QVBoxLayout(cw)
-            col.setContentsMargins(6, 7, 6, 7)
-            col.setSpacing(4)
-            hname = p.get("name") or "…"
-            htag = p.get("tag") or ""
-            hid = hname + (("#" + htag) if htag else "")
-            head = LinkLabel(_elide(hid, 118, 12, True), 12, True, Qt.AlignCenter)
-            head.set_colors(self._c("text"), self._c("accent_hi"))
-            head.setToolTip(hid)
-            head.clicked.connect(lambda n=hname, t=htag, pu=ppuuid: self.open_profile(n, t, pu))
-            col.addWidget(head)
-            # 战绩铺满整列：先按模式筛选，再按当前高度算能放几条，有多少放多少（每条均分剩余高度）
-            hide = getattr(self, "_hide_modes", None) or set()
-            raw_games = p.get("games") or []
-            games = [g for g in raw_games
-                     if (g.get("modeLabel") or g.get("mode") or "其他") not in hide]
-            hidden_n = len(raw_games) - len(games)
-            shown = games[:self._bp_fit_n()]
-            cell_h = self._bp_cell_h()
-            for g in shown:
-                gc = ClickFrame()
-                gc.setObjectName("gcell")
-                gc.setCursor(Qt.PointingHandCursor)
-                # 固定高度：条数不够时下面留空，不把格子拉高铺满
-                gc.setFixedHeight(cell_h)
-                gid_s = str(g.get("gameId") or "")
-                gpos = (g.get("position") or "").lower()
-                if gpos not in ("top", "jungle", "middle", "bottom", "utility"):
-                    gpos = ""
-                gspells = [s for s in (g.get("spells") or []) if s.get("icon")][:2]
-                tip_parts = [g.get("champion") or ""]
-                if gpos:
-                    tip_parts.append(POS.get(gpos, "补位"))
-                snames = [s.get("name") for s in gspells if s.get("name")]
-                if snames:
-                    tip_parts.append("/".join(snames))
-                gc.setToolTip("点击查看这局（%s）的详细战绩" %
-                              " · ".join([x for x in tip_parts if x]))
-                gc.clicked.connect(lambda gid=gid_s, n=hname, t=htag, pu=ppuuid:
-                                   self.open_profile(n, t, pu, gid))
-                win = g.get("win")
-                base = self._c("win") if win else self._c("lose")
-                gc.setStyleSheet(
-                    "QFrame#gcell{background:%s;border:1px solid transparent;border-radius:6px;}"
-                    "QFrame#gcell:hover{background:%s;border-top-color:%s;"
-                    "border-left-color:%s;border-bottom-color:%s;border-right-color:%s;}"
-                    % (base, _hover_bg(base, self._theme), self._c("hi"),
-                       self._c("hi"), self._c("lo"), self._c("lo")))
-                gl = QtWidgets.QHBoxLayout(gc)
-                gl.setContentsMargins(4, 2, 4, 2)
-                gl.setSpacing(5)
-                ch = QtWidgets.QLabel()
-                ch.setFixedSize(32, 32)
-                icon_url = g.get("championIcon") or ""
-                cpix = self.icons.pixmap(icon_url, 32)
-                if cpix:
-                    # 裁成圆形，避免显示不全
-                    ch.setPixmap(_round_pixmap(cpix, 32))
-                else:
-                    ch.setText("?")
-                    ch.setStyleSheet("color:%s;font-size:11px;" % self._c("sub"))
-                self._bp_icon_labels.append((ch, icon_url, 32, True))
-                gl.addWidget(ch)
-                mid = QtWidgets.QVBoxLayout()
-                mid.setSpacing(0)
-                # 三行居中：日期 / 模式 / 战绩(KDA)
-                created = g.get("created") or 0
-                try:
-                    date_s = datetime.datetime.fromtimestamp(created / 1000).strftime("%m/%d") \
-                        if created > 1e12 else ""
-                except Exception:
-                    date_s = ""
-                mode_name = g.get("modeLabel") or g.get("mode") or ""
-                dt = QtWidgets.QLabel(date_s)
-                dt.setAlignment(Qt.AlignCenter)
-                dt.setStyleSheet("font-size:11px;font-weight:500;background:transparent;")
-                mode = QtWidgets.QLabel(mode_name)
-                mode.setAlignment(Qt.AlignCenter)
-                mode.setStyleSheet("font-size:11px;color:%s;background:transparent;"
-                                   % self._c("sub"))
-                kda = QtWidgets.QLabel("%s/%s/%s" %
-                                       (g.get("kills"), g.get("deaths"), g.get("assists")))
-                kda.setAlignment(Qt.AlignCenter)
-                kda.setStyleSheet("font-size:11px;font-weight:500;background:transparent;")
-                # 文字允许被压缩（居中裁剪），绝不把右侧图标挤出格子外
-                _ign = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Ignored,
-                                             QtWidgets.QSizePolicy.Preferred)
-                for _lb in (dt, mode, kda):
-                    _lb.setSizePolicy(_ign)
-                    _lb.setMinimumWidth(0)
-                mid.addWidget(dt); mid.addWidget(mode); mid.addWidget(kda)
-                gl.addLayout(mid, 1)
-                # 这一把的分路 + 召唤师技能（竖排在右侧，省宽度；乱斗/斗魂等无分路就不显示分路）
-                if gpos or gspells:
-                    sw = QtWidgets.QWidget()
-                    sw.setFixedWidth(15)
-                    # 去掉全局 QWidget 底色，否则图标后面会露出一条黑框
-                    sw.setStyleSheet("background:transparent;")
-                    sv = QtWidgets.QVBoxLayout(sw)
-                    sv.setContentsMargins(0, 0, 0, 0)
-                    sv.setSpacing(1)
-                    sv.addStretch(1)
-                    if gpos:
-                        rp = role_pixmap(gpos, 15)
-                        if rp is not None:
-                            rl = QtWidgets.QLabel()
-                            rl.setPixmap(rp)
-                            rl.setFixedSize(15, 15)
-                            rl.setStyleSheet("background:transparent;")
-                            sv.addWidget(rl)
-                    for sp in gspells:
-                        sicon = sp.get("icon") or ""
-                        sl = QtWidgets.QLabel()
-                        sl.setFixedSize(15, 15)
-                        sl.setStyleSheet("background:transparent;")
-                        spix = self.icons.pixmap(sicon, 15)
-                        if spix is not None:
-                            sl.setPixmap(spix.scaled(15, 15, Qt.KeepAspectRatio,
-                                                     Qt.SmoothTransformation))
-                        self._bp_icon_labels.append((sl, sicon, 15, False))
-                        sv.addWidget(sl)
-                    sv.addStretch(1)
-                    gl.addWidget(sw, 0, Qt.AlignVCenter)
-                # 子控件不吃鼠标，整格才有悬停立体效果
-                for sub in gc.findChildren(QtWidgets.QWidget):
-                    sub.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-                col.addWidget(gc, 0)
-            # 被模式筛选隐藏掉的场次给个说明：否则整列空着 / 只剩一两场时看不出原因
-            if hidden_n > 0 and len(shown) < self._bp_fit_n():
-                hf = ClickFrame()
-                hf.setCursor(Qt.PointingHandCursor)
-                hf.setToolTip("点击调整模式筛选")
-                hf.setStyleSheet("QFrame{background:transparent;border:0;}")
-                hf.clicked.connect(self._open_mode_filter)
-                hl = QtWidgets.QVBoxLayout(hf)
-                hl.setContentsMargins(0, 0, 0, 0)
-                if not shown:
-                    htxt = "最近 %d 场均为已隐藏模式\n点这里调整筛选" % len(raw_games)
-                    hpad = "14px 4px"
-                else:
-                    htxt = "另有 %d 场已隐藏模式" % hidden_n
-                    hpad = "3px 0 0"
-                hint = QtWidgets.QLabel(htxt)
-                hint.setAlignment(Qt.AlignCenter)
-                hint.setWordWrap(True)
-                hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-                hint.setStyleSheet("color:%s;font-size:%dpx;background:transparent;padding:%s;"
-                                   % (self._c("muted"), 11 if not shown else 10, hpad))
-                hl.addWidget(hint)
-                col.addWidget(hf)
-            # 战绩不够就空着，贴顶排列
-            col.addStretch(1)
-            self.bp_cols.addWidget(cw, 1)
+                    spell_pixs.append(spix.scaled(15, 15, Qt.KeepAspectRatio,
+                                                  Qt.SmoothTransformation))
+            created = g.get("created") or 0
+            try:
+                date_s = datetime.datetime.fromtimestamp(created / 1000).strftime("%m/%d") \
+                    if created > 1e12 else ""
+            except Exception:
+                date_s = ""
+            cell = _BpGameCell(
+                bool(g.get("win")), cpix, date_s,
+                g.get("modeLabel") or g.get("mode") or "",
+                "%s/%s/%s" % (g.get("kills"), g.get("deaths"), g.get("assists")),
+                rp, spell_pixs, cell_h, cell_colors,
+                getattr(self, "_font_family", ""),
+                "点击查看这局（%s）的详细战绩" % " · ".join([x for x in tip_parts if x]))
+            cell.clicked.connect(lambda gid=gid_s, n=hname, t=htag, pu=ppuuid:
+                                 self.open_profile(n, t, pu, gid))
+            cells.append((cell, icon_url, spell_icons))
+            col.addWidget(cell, 0)
+        # 被模式筛选隐藏掉的场次给个说明：否则整列空着 / 只剩一两场时看不出原因
+        if hidden_n > 0 and len(shown) < self._bp_fit_n():
+            hf = ClickFrame()
+            hf.setCursor(Qt.PointingHandCursor)
+            hf.setToolTip("点击调整模式筛选")
+            hf.setStyleSheet("QFrame{background:transparent;border:0;}")
+            hf.clicked.connect(self._open_mode_filter)
+            hl = QtWidgets.QVBoxLayout(hf)
+            hl.setContentsMargins(0, 0, 0, 0)
+            if not shown:
+                htxt = "最近 %d 场均为已隐藏模式\n点这里调整筛选" % len(raw_games)
+                hpad = "14px 4px"
+            else:
+                htxt = "另有 %d 场已隐藏模式" % hidden_n
+                hpad = "3px 0 0"
+            hint = QtWidgets.QLabel(htxt)
+            hint.setAlignment(Qt.AlignCenter)
+            hint.setWordWrap(True)
+            hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            hint.setStyleSheet("color:%s;font-size:%dpx;background:transparent;padding:%s;"
+                               % (self._c("muted"), 11 if not shown else 10, hpad))
+            hl.addWidget(hint)
+            col.addWidget(hf)
+        # 战绩不够就空着，贴顶排列
+        col.addStretch(1)
+        return pf, cw
 
     # ---------------- 实时对局
 

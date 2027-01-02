@@ -741,8 +741,11 @@ class GameMonitor(threading.Thread):
         # 自动操作：接受对局 / 预选英雄 / 自动 ban / 倒计时锁定（各自独立开关，默认关）
         try:
             self._auto_actions(client, flow_phase, cs, champ_map, now)
-        except Exception:
-            pass
+        except Exception as e:
+            try:
+                _auto_log(now, "error", "自动操作异常：%s" % e, False, 0)
+            except Exception:
+                pass
 
         name = me.get("gameName") or me.get("displayName") or ""
         tag = me.get("tagLine") or ""
@@ -1071,19 +1074,30 @@ class GameMonitor(threading.Thread):
                     st["ban"] = "没有可禁用的英雄"
                 else:
                     name = _champ_name(champ_map, cand)
-                    code, _ = client.patch(
-                        f"/lol-champ-select/v1/session/actions/{my_ban.get('actionId')}",
-                        {"championId": cand})
-                    if code in (200, 204):
-                        tried[f"ban:{cand}"] = "ok"
-                        used.add(cand)
-                        st["ban"] = "已禁用 " + name
-                        _auto_log(now, "ban", f"已禁用 {name}", True, code)
+                    # LCU 的 action 对象里字段名是 id（旧版文档里才叫 actionId）
+                    aid = my_ban.get("id") or my_ban.get("actionId")
+                    if not aid:
+                        st["ban"] = "等待禁用回合"
                     else:
-                        tried[f"ban:{cand}"] = "fail"
-                        st["ban"] = f"禁用失败({code or '无响应'})"
-                        _auto_log(now, "ban", f"禁用 {name} 失败（{code or '无响应'}）",
-                                  False, code)
+                        code, _ = client.patch(
+                            f"/lol-champ-select/v1/session/actions/{aid}",
+                            {"championId": cand})
+                        if code in (200, 204):
+                            # 有的版本 PATCH 只选中不完成，再补一次 complete（失败忽略）
+                            try:
+                                client.post(
+                                    f"/lol-champ-select/v1/session/actions/{aid}/complete", {})
+                            except Exception:
+                                pass
+                            tried[f"ban:{cand}"] = "ok"
+                            used.add(cand)
+                            st["ban"] = "已禁用 " + name
+                            _auto_log(now, "ban", f"已禁用 {name}", True, code)
+                        else:
+                            tried[f"ban:{cand}"] = "fail"
+                            st["ban"] = f"禁用失败({code or '无响应'})"
+                            _auto_log(now, "ban", f"禁用 {name} 失败（{code or '无响应'}）",
+                                      False, code)
 
         # ---------- 倒计时快结束时自动锁定预选英雄
         if not cfg["lockEnabled"]:
@@ -1123,18 +1137,33 @@ class GameMonitor(threading.Thread):
                 else:
                     name = _champ_name(champ_map, cid)
                     _AUTO["lock_tries"] += 1
-                    code, _ = client.patch(
-                        f"/lol-champ-select/v1/session/actions/{my_pick.get('actionId')}",
-                        {"championId": cid})
-                    if code in (200, 204):
-                        _AUTO["locked"] = True
-                        st["lock"] = "已锁定 " + name
-                        _auto_log(now, "lock", f"已锁定 {name}", True, code)
+                    aid = my_pick.get("id") or my_pick.get("actionId")
+                    if not aid:
+                        st["lock"] = "等待选人回合"
                     else:
-                        st["lock"] = f"锁定失败({code or '无响应'})"
-                        if _AUTO["lock_tries"] >= 3:
-                            _auto_log(now, "lock",
-                                      f"锁定 {name} 失败（{code or '无响应'}）", False, code)
+                        code, _ = client.patch(
+                            f"/lol-champ-select/v1/session/actions/{aid}",
+                            {"championId": cid})
+                        if code in (200, 204):
+                            # 选人动作要先选中英雄，再调 complete 才算锁定
+                            code2, _ = client.post(
+                                f"/lol-champ-select/v1/session/actions/{aid}/complete", {})
+                            if code2 in (200, 204):
+                                _AUTO["locked"] = True
+                                st["lock"] = "已锁定 " + name
+                                _auto_log(now, "lock", f"已锁定 {name}", True, code2)
+                            else:
+                                # PATCH 成功但 complete 失败：下一轮看 done_pick 是否其实已锁上
+                                st["lock"] = "锁定中…" if _AUTO["lock_tries"] < 3 else "锁定失败"
+                                if _AUTO["lock_tries"] >= 3:
+                                    _auto_log(now, "lock",
+                                              f"锁定 {name} 失败（{code2 or '无响应'}）",
+                                              False, code2)
+                        else:
+                            st["lock"] = f"锁定失败({code or '无响应'})"
+                            if _AUTO["lock_tries"] >= 3:
+                                _auto_log(now, "lock",
+                                          f"锁定 {name} 失败（{code or '无响应'}）", False, code)
 
 
 _MONITOR = None

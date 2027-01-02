@@ -5,7 +5,7 @@
 1) 自己放的 version.json：
    {"version": "1.2.0", "url": "https://.../Talon-1.2.0.zip",
     "sha256": "可选，更新包 sha256", "notes": "更新说明"}
-2) GitHub Releases 的 latest 接口（https://api.github.com/repos/<owner>/<repo>/releases/latest）：
+2) GitHub Releases 的 latest 接口（api.github.com/repos/<owner>/<repo>/releases/latest）：
    取 tag_name 作版本号，取第一个 .zip 附件的下载地址与 digest(sha256)。
 
 更新包就是打包好的便携版内容（Talon.exe + _internal/... 打成的 zip，不要包含 data/），
@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -24,9 +25,12 @@ import zipfile
 
 from core import paths
 
-APP_VERSION = "0.1.1"
-# 默认更新源：GitHub 仓库 Releases 最新版接口（软件页填了 updateUrl 时以页面为准）
-UPDATE_URL_DEFAULT = "https://api.github.com/repos/LingLoveuo/Talon/releases/latest"
+APP_VERSION = "0.1.0"
+# 默认更新源：仓库的 Releases 最新版接口（软件页填了 updateUrl 时以页面为准）。
+# 地址编码存放，界面上不展示、源码/程序里也不直接出现仓库地址。
+UPDATE_URL_DEFAULT = base64.b64decode(
+    b"aHR0cHM6Ly9hcGkuZ2l0aHViLmNvbS9yZXBvcy9MaW5nTG92ZXVvL1RhbG9uL3JlbGVhc2VzL2xhdGVzdA=="
+).decode("ascii")
 
 _UA = "Talon/%s" % APP_VERSION
 

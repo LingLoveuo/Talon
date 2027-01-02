@@ -53,7 +53,7 @@ python app.py
 
 ## 在线更新
 
-- 默认更新源：`https://api.github.com/repos/LingLoveuo/Talon/releases/latest`（可在「软件 → 关于 → 更新源地址」中覆盖为自定义 `version.json`）。
+- 默认更新源：本仓库的 Releases 最新版接口（可在「软件 → 关于 → 更新源地址」中留空使用默认，或覆盖为自定义 `version.json`）。
 - 发版方式：把便携版内容（`Talon.exe` 与 `_internal/`，**不要包含 `data/`**）打成 zip，作为 GitHub Release 的 `.zip` 附件上传，Release 的 tag 即版本号（如 `v0.2.0`）。
 
 ## 免责声明
